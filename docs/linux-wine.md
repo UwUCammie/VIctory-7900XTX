@@ -1258,8 +1258,66 @@ fetched pieces that follow one another in a copy and in the fetch buffer go down
 launcher's settings, `VICTORY_AB=10` over the two, town): the guards' skip -0.1 ms a frame,
 its nine-tenths -2.5 ms (22 pairs); the copy runs +0.9 ms (21 pairs, mean -1.9). Noise
 both; on by default, as cheaper by construction. Not taken: their builder skip with ray
-tracing off (61678c5, a module of its own for `XboxBvhBuilder.dll` that leaves the
-title's post-build sizes unwritten) and the "wave" commits measured on Windows.
+tracing off (61678c5: measured next, runs 283-285) and the "wave" commits measured on
+Windows.
+
+### The builder's calls left out with ray tracing off (RAZDA4A XEN 61678c5, runs 283-285)
+
+Not merged: no gain here. The idea, from crossducking/RAZDA4A-XEN 61678c5: with ray
+tracing off every dispatch of the console's structure builder is dropped when its list is
+translated (150 to 290 a frame in town), so its builds, copies and rehydrations
+(`XboxBvhBuilder.dll`) need not be recorded at all. Tried in a worktree as hooks over
+those three methods and the constructor, the title's own DLL still loaded as before and
+serving the rest (theirs serves the whole DLL and loads the title's behind it); on unless
+`VICTORY_BVH_SKIP_OFF=0` or `VICTORY_BVH_BUILDER=1`, and switched in a run by `VICTORY_AB`.
+Kept on the local branch `test/bvh-skip-61678c5`.
+
+What leaving the calls out changes in memory was looked at first:
+
+- All 52 programs in the DLL have a spilled user-data table, which is how a pipeline is
+  known as the builder's: every dispatch it records is dropped before anything is bound,
+  the 53 pipelines its constructor makes included.
+- The sizes the title asks for with a build (it takes memory of the compacted size a frame
+  or two later) are written by such a dispatch too, a 1x1x1 one with the destination as a
+  root view (the DLL's +0x1c540 and +0x1c7c0), not by the DLL's own code. So they are
+  unwritten today, and nothing of ours is put there.
+- Run 283 (240 s, the calls made, `VICTORY_BVH_SKIP_CHECK=1`): over 14,336 builds (three a
+  frame, some thirty structures in them), the start of each structure and each size asked
+  for were compared before and after the call: 157,299 places, none changed. The 7,954
+  sizes asked for all held 0. In run 284 the title asked for no copy, and for 1,077
+  rehydrations in four minutes.
+
+Run 285 (600 s, read from 150 s, the launcher's settings, `VICTORY_AB=10` over the switch,
+Gapfels' save and the scripted walk; 45 phases, the 43 inner ones each against the mean
+of the two beside it):
+
+| | Calls made | Calls left out | Left out minus made |
+|---|---|---|---|
+| Frame (median of the phases' medians) | 40.6 ms | 38.2 ms | -0.1 ms (mean -0.2, standard error 0.6) |
+| Frame, with the draws taken out (least squares) | | | -0.3 ms (0.5) |
+| Per 1,000 draws | | | -0.12 ms (0.07) |
+| Draws a frame | 7,238 | 6,856 | |
+| Submitting thread's work a frame | 27.1 ms | 27.3 ms | |
+| List calls translated a frame | 53,005 | 51,094 | -600 to -800 (1,300) |
+| Their translation, all threads | 243 ms | 238 ms | +1.2 ms (5.5) |
+| "dropped ... the structure builder" | 150 to 290 a frame | 0 | |
+
+The builder's commands are 1 to 3 % of what the title records in a frame, and what they
+cost does not show: not in the frame, not on the submitting thread, not in the
+translation. RAZDA4A's "about 2,000 dispatches, allocations and barriers fewer a frame" is
+about right in count and is too little to matter on this card in town.
+
+The picture (runs 283 and 284, 240 s each with `VICTORY_CAPTURE_WORLD=1`, the calls made
+and left out): car paint, skin, eyes and glass alike where the game dealt the same scene
+(it deals other parked cars and another pose from run to run; run 284 against run 280).
+One difference: in run 284 the man's denim shorts are black, only their seams lit, from
+the first frame of the world to the last. They are grey in run 283 and in the nine town
+runs before (273, 275 to 282). Not a steady effect of the switch: in run 285, where the
+first calls of the run were left out as well, they are grey in a frame saved while the
+calls were left out. Once in two runs with the calls left out and never in ten without;
+cause not known, not followed further as there is no gain to keep.
+
+No device lost and no amdgpu timeout in the three runs.
 
 ## Tools
 
