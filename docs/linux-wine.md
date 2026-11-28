@@ -1248,6 +1248,19 @@ scene's; per draw it costs about 3 %. Defaults: `VICTORY_SPAN_CHUNK` on, the fou
 off in the code; `scripts/play-1080p.sh` turns all four on (the user's choice: neutral in
 town, and the two picture fixes wanted), as runs 276, 278 and 280 had them.
 
+### Two of RAZDA4A XEN's (run 282)
+
+From crossducking/RAZDA4A-XEN's `dev` branch: 77d7fd4 (`title_memory_written` and
+`title_memory_allocated` take the guards' exclusive hold only when the range has a block in
+`PROTECTED`, or a held block; `VICTORY_GUARDS_SKIP=0`: as before) and 314a6e5 (the relay's
+fetched pieces that follow one another in a copy and in the fetch buffer go down in one
+`CopyBufferRegion`; `VICTORY_RELAY_COPY_RUNS=0`: one a piece). Run 282 (600 s, the
+launcher's settings, `VICTORY_AB=10` over the two, town): the guards' skip -0.1 ms a frame,
+its nine-tenths -2.5 ms (22 pairs); the copy runs +0.9 ms (21 pairs, mean -1.9). Noise
+both; on by default, as cheaper by construction. Not taken: their builder skip with ray
+tracing off (61678c5, a module of its own for `XboxBvhBuilder.dll` that leaves the
+title's post-build sizes unwritten) and the "wave" commits measured on Windows.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

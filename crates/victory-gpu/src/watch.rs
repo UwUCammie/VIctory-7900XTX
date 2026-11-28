@@ -2264,8 +2264,14 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // No held block there: the exclusive hold of the guards is not taken
+    // (after crossducking/RAZDA4A-XEN 77d7fd4).
+    if guards_skip() && guards_shared().held.range(first..last).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -2647,6 +2653,18 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
         return g;
     }
     waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// `VICTORY_GUARDS_SKIP=0`: [`title_memory_written`] and
+/// [`title_memory_allocated`] take the exclusive hold of the guards whatever
+/// the range holds, as before (on by default; A/B-able by that name).
+fn guards_skip() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARDS_SKIP") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDS_SKIP").is_none_or(|v| v != "0"))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3611,7 +3629,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // No block there in `PROTECTED` (which is set before a block is guarded
+    // and cleared after it is opened): nothing to open, and the exclusive
+    // hold of the guards is not taken for it (DirectStorage's writes, mostly;
+    // after crossducking/RAZDA4A-XEN 77d7fd4).
+    if !guards_skip() || PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
