@@ -18,6 +18,9 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//! `VICTORY_DSTORAGE_PRIORITY=-1` runs the workers below normal priority so
+//! they yield CPU time to the game's runnable threads during streaming bursts.
+//! The default is normal, and the accepted range is -2 through 2.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -629,15 +632,32 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let priority = std::env::var("VICTORY_DSTORAGE_PRIORITY")
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .map_or(0, |value| value.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: the pseudo-handle refers to this worker.
+                            if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+                                let error = std::io::Error::last_os_error();
+                                static REPORTED: std::sync::Once = std::sync::Once::new();
+                                REPORTED.call_once(|| {
+                                    tracing::warn!(%error, priority, "dstorage: could not set worker priority");
+                                });
+                            }
+                        }
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, priority, "dstorage: workers");
     });
     Some(scheduler)
 }
