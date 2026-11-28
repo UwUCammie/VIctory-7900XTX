@@ -19,7 +19,11 @@ pub(super) fn times(output: (u32, u32)) -> Option<u32> {
     }
 }
 
-pub(super) fn requested(output: (u32, u32), setting: Option<&OsStr>, planes: Option<&OsStr>) -> bool {
+pub(super) fn requested(
+    output: (u32, u32),
+    setting: Option<&OsStr>,
+    planes: Option<&OsStr>,
+) -> bool {
     times(output).is_some() && setting == Some(OsStr::new("1")) && planes != Some(OsStr::new("0"))
 }
 
@@ -46,10 +50,15 @@ pub(super) fn output_code(output: (u32, u32)) -> Vec<u8> {
     prefix.extend(output.1.to_le_bytes());
     prefix.extend([0x48, 0x89, 0x41, 0x1c]); // resolutionFullscreen = rax
     // lea rdx, [rax + 2*rax] or [rax + rax]: both halves times 3 or 2, 3840x2160.
-    prefix.extend([0x48, 0x8d, 0x14, if times(output) == Some(2) { 0x00 } else { 0x40 }]);
+    prefix.extend([
+        0x48,
+        0x8d,
+        0x14,
+        if times(output) == Some(2) { 0x00 } else { 0x40 },
+    ]);
     prefix.extend([0x48, 0x89, 0x51, 0x04]); // uiResolution = rdx
-    prefix.extend([0xc6, 0x01, 0x01]);       // uiOverlay = true
-    prefix.extend([0x8b, 0x79, 0x20]);       // edi = output height; eax still holds width
+    prefix.extend([0xc6, 0x01, 0x01]); // uiOverlay = true
+    prefix.extend([0x8b, 0x79, 0x20]); // edi = output height; eax still holds width
     // The rest of the original block sets the screen size and only notifies
     // the renderer if the height changed. Its branches stay at the same addresses.
     let mut code = OUTPUT.bytes.to_vec();
@@ -91,6 +100,9 @@ mod tests {
             assert_eq!(code.len(), OUTPUT.bytes.len());
             assert_eq!(code[35..], OUTPUT.bytes[35..]);
         }
-        assert_eq!(u32::from_le_bytes(SPLIT_POOL) - u32::from_le_bytes(SINGLE_POOL), 18 << 20);
+        assert_eq!(
+            u32::from_le_bytes(SPLIT_POOL) - u32::from_le_bytes(SINGLE_POOL),
+            18 << 20
+        );
     }
 }

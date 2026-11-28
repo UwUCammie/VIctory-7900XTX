@@ -37,11 +37,17 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **Interface.** The title lays its interface out in pixels of a
+//!   3840x2160 screen (`video/uiResolution`), and with `video/uiOverlay`
+//!   presents it as a second plane over the scene. At a smaller output
+//!   without that, tips, prompts and subtitles keep their 3840x2160 size in
+//!   pixels. `VICTORY_UI_PLANE_720=1` (with `VICTORY_OUTPUT=1280x720` or
+//!   `1920x1080`; [`ui_plane`]) asks for the overlay with an interface of
+//!   3840x2160, three or two times the scene each way, and for the display
+//!   pool the title has for two planes (82 MiB in place of 64); the host
+//!   composes the second plane onto the first (`VICTORY_PLANES`).
 
 use crate::frame_rate::Patched;
-
-#[cfg(any(windows, test))]
-mod viewbox;
 
 #[cfg(any(windows, test))]
 mod ui_plane;
@@ -348,12 +354,6 @@ unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
             asked.push((&OUTPUT, ui_plane::output_code((w, h)), format!("{w}x{h} scene, 3840x2160 interface")));
         } else {
             asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        }
-        if !separate_ui && viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref())
-            // SAFETY: the mapped image is live and the output override has not been applied.
-            && unsafe { matches(base, size, &OUTPUT) } == Patched::Done
-        {
-            asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
         }
         if !separate_ui && (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
