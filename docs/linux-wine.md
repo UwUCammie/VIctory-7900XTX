@@ -1201,6 +1201,18 @@ are translated a second time without the rule (`structure::without_quad_helpers`
 46.5 ms a frame as before it): no fault, glass and people drawn as before. Whether the
 flares' blocks are gone is not known: no flare came into view in either run.
 
+### Vehicles' paint, and the levels a texture's slot shows (anoyarou, runs 275-280)
+
+Two fixes from anoyarou/VIctory-RDNA4-linux, both after MTrv0/VIctory-AMD-UM, both on by
+default: a root view that ends less than 256 KiB before its 4 MiB cell's line reads on past
+it (469403d; `VICTORY_ROOT_REACH_KB=0`: as before), and a texture drawn through a table
+counts as uploaded only if its staging holds the levels its slot shows (72ad334;
+`VICTORY_TABLED_LEVELS=0`: as before). In town (Gapfels' save, the scripted walk), the
+pick-up beside Jason was drawn black before, and shows its blue paint, its lettering and
+its panels with them (run 280 against run 279, frames 1,396 and 1,401). They were measured
+with seven other fixes in one build, 43.1 and 43.0 ms a frame against 42.2 and 40.9
+(runs 275-278); the 1.5 ms is being looked for among the others, which are not merged.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
