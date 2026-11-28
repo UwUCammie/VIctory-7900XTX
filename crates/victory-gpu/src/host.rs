@@ -532,6 +532,62 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the periodic [`sweep`] runs on a thread of its own at low
+/// priority, without settling the flights in the air first
+/// (`VICTORY_SWEEP_ASYNC=1`; off by default; in-run A/B-able). On the
+/// submitting thread it was a settle of everything in the air and the sweep
+/// every 1.5 s: 9-11 ms stalls of that thread (timeline sc-tl1). What the
+/// sweep lets go of is only what nothing holds (no list, flying or not, no
+/// slot), as the list threads already record beside it.
+/// After RAZDA4A XEN (crossducking/RAZDA4A-XEN d16ca9a7d).
+/// Whether a flush's refreshes go up to 32 spans a job (on by default;
+/// `VICTORY_SPAN_CHUNK=0`: one a job, as before; A/B-able by that name).
+fn span_chunked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPAN_CHUNK") {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_SPAN_CHUNK").is_none_or(|v| v != "0"));
+    *ON
+}
+
+fn sweep_async() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SWEEP_ASYNC") {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_SWEEP_ASYNC").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Has the `victory-sweep` thread run [`sweep`] once, without waiting for it.
+fn sweep_beside() {
+    static DUE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let worker = || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            loop {
+                let mut due = DUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = DUE.1.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+                drop(due);
+                let _sweeping = crate::timeline::span("the sweep, beside");
+                sweep();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("victory-sweep".into()).spawn(worker) {
+            tracing::warn!(error = %e, "no thread for the sweep: nothing is let go");
+        }
+    });
+    *DUE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    DUE.1.notify_one();
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -1203,6 +1259,22 @@ mod tests {
         assert_eq!(dst, [7; 4]);
         super::zero_between(&mut dst, 100, &[]);
         assert_eq!(dst, [0; 4]);
+    }
+
+    #[test]
+    fn relay_copy_runs_coalesces_adjacent_pieces_only() {
+        let a = std::sync::Arc::new(1u32);
+        let b = std::sync::Arc::new(2u32);
+        let pieces = vec![
+            (a.clone(), 0x0000, 0x10000, 0),
+            (a.clone(), 0x10000, 0x20000, 0x10000),
+            (a.clone(), 0x30000, 0x40000, 0x20000),
+            (b.clone(), 0x40000, 0x50000, 0x30000),
+        ];
+        let joined: Vec<(u32, usize, usize, u64)> =
+            super::relay_copy_runs(&pieces, true).map(|(s, lo, hi, at)| (*s, lo, hi, at)).collect();
+        assert_eq!(joined, vec![(1, 0x0000, 0x20000, 0), (1, 0x30000, 0x40000, 0x20000), (2, 0x40000, 0x50000, 0x30000)]);
+        assert_eq!(super::relay_copy_runs(&pieces, false).count(), 4);
     }
 
     /// Zeros for a title destination that went meanwhile are no fault.
@@ -2623,6 +2695,37 @@ fn relay_exact() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
+/// A piece fetched back by the relay: its copy, its range in the copy, and
+/// where it lands in the fetch buffer.
+type RelayPiece<T> = (std::sync::Arc<T>, usize, usize, u64);
+
+/// Pieces of one copy that follow one another, in the copy and in the fetch
+/// buffer, as one `CopyBufferRegion` each run (`join`); the pieces stay as
+/// they are for the merges. After crossducking/RAZDA4A-XEN 314a6e5.
+fn relay_copy_runs<T>(pieces: &[RelayPiece<T>], join: bool) -> impl Iterator<Item = (&T, usize, usize, u64)> {
+    pieces
+        .chunk_by(move |left, right| {
+            join && std::sync::Arc::ptr_eq(&left.0, &right.0)
+                && left.2 == right.1
+                && left.3.checked_add((left.2 - left.1) as u64) == Some(right.3)
+        })
+        .map(|run| {
+            let (shadow, start, _, dest) = &run[0];
+            (shadow.as_ref(), *start, run[run.len() - 1].2, *dest)
+        })
+}
+
+/// `VICTORY_RELAY_COPY_RUNS=0`: one copy a fetched piece, as before (on by
+/// default: [`relay_copy_runs`]; A/B-able by that name).
+fn relay_join_runs() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RELAY_COPY_RUNS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY_RUNS").is_none_or(|v| v != "0"))
+}
+
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
@@ -5024,8 +5127,9 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let src_pieces = check.as_ref().map_or(&pieces[..], |c| &c.copies[..]);
+                for (shadow, lo, hi, at) in relay_copy_runs(src_pieces, relay_join_runs()) {
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5825,7 +5929,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_async() && !upcheck::on() {
+            // On a thread of its own, without a moment made with nothing in
+            // the air: what it lets go of is what no list holds.
+            let now = now_ms();
+            if now > SWEPT.load(Ordering::Relaxed) + 1500 {
+                SWEPT.store(now, Ordering::Relaxed);
+                sweep_beside();
+            }
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -8705,19 +8817,27 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // Up to 32 spans a job (zocram4cc accf864, Some1sm/clankerVI wave
+        // 24b), where theirs are grouped by copy and ours are single ranges:
+        // at least 64 jobs while there are spans for them, so that a short
+        // flush still spreads over the threads.
+        let span_chunk = if span_chunked() { (spans.len() / 64).clamp(1, 32) } else { 1 };
+        let span_chunks = spans.len().div_ceil(span_chunk);
+        crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(chunk) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            let end = ((chunk + 1) * span_chunk).min(spans.len());
+            for (shadow, from, to) in &spans[chunk * span_chunk..end] {
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();

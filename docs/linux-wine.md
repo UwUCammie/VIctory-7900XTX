@@ -1211,7 +1211,55 @@ counts as uploaded only if its staging holds the levels its slot shows (72ad334;
 pick-up beside Jason was drawn black before, and shows its blue paint, its lettering and
 its panels with them (run 280 against run 279, frames 1,396 and 1,401). They were measured
 with seven other fixes in one build, 43.1 and 43.0 ms a frame against 42.2 and 40.9
-(runs 275-278); the 1.5 ms is being looked for among the others, which are not merged.
+(runs 275-278); the 1.5 ms is looked for below.
+
+### Seven others' fixes in town, one run with each switched by turns (run 281)
+
+Merged after these runs, each credited in its commit: zocram4cc/victory-linux-perf
+4d590bd (`VICTORY_ASK_ONE_WAVE=1`, clankerVI wave 31b: a submission's write-watch askings
+in one parallel wave), 995574a and accf864 (clankerVI waves 24a and 24b: `send_copied`
+tests a copy's range before taking it; a flush's refreshes up to 32 spans a job, at least
+64 jobs, `VICTORY_SPAN_CHUNK=0` one a job), afc5840 (`VICTORY_SWEEP_ASYNC=1`, RAZDA4A XEN:
+the periodic sweep on its own thread), leotux 26c0cbf (a list's descriptor slots given
+back under one hold of each heap's lock), VIctory-NVIDIA dbe0895 (`VICTORY_NAN_SCRUB=1`,
+vvzxcvv: NaN and infinity in written colours become 0; part of the cache's key; 195
+refused as before) and 88e34a4 (`VICTORY_AMBIENT_SPECULAR_BOUND=1`, 1mosce: the
+reflections stand-in also where the miss program has no depth of the picture; it ran
+about 220 times every 10 s in town). Not taken: leotux e1ff956 (protections asked with
+the lock given back: built on their sharded guards, which this branch has not) and
+clankerVI wave 29c (here `ahead` is one range a copy, found by one hash lookup).
+
+Run 281 (600 s, read from 150 s, `VICTORY_AB=10` over four switches, Gapfels' save and
+the scripted walk): each switch's phases against the phase before them that differs by
+that switch alone, median of the differences of their median frames, and per 1,000
+draws:
+
+| Switch | Pairs | Frame, on minus off | Per 1,000 draws |
+|---|---|---|---|
+| `VICTORY_ASK_ONE_WAVE` | 22 | +0.5 ms | +0.07 ms |
+| `VICTORY_SWEEP_ASYNC` | 21 | +1.7 ms (mean 0.0) | -0.07 ms |
+| `VICTORY_SPAN_CHUNK` | 20 | -1.1 ms | -0.06 ms |
+| `VICTORY_AMBIENT_SPECULAR_BOUND` | 19 | -2.7 ms (940 draws fewer) | +0.20 ms |
+
+None is a gain here: zocram4cc's -3.0 ms for the one wave (RX 6900 XT, Series S mode,
+the asking 5.5 ms of their submitting thread) does not show on this card in town. The
+stand-in's pairs are 80 s apart (its bit changes last), so its frame figure is the
+scene's; per draw it costs about 3 %. Defaults: `VICTORY_SPAN_CHUNK` on, the four others
+off in the code; `scripts/play-1080p.sh` turns all four on (the user's choice: neutral in
+town, and the two picture fixes wanted), as runs 276, 278 and 280 had them.
+
+### Two of RAZDA4A XEN's (run 282)
+
+From crossducking/RAZDA4A-XEN's `dev` branch: 77d7fd4 (`title_memory_written` and
+`title_memory_allocated` take the guards' exclusive hold only when the range has a block in
+`PROTECTED`, or a held block; `VICTORY_GUARDS_SKIP=0`: as before) and 314a6e5 (the relay's
+fetched pieces that follow one another in a copy and in the fetch buffer go down in one
+`CopyBufferRegion`; `VICTORY_RELAY_COPY_RUNS=0`: one a piece). Run 282 (600 s, the
+launcher's settings, `VICTORY_AB=10` over the two, town): the guards' skip -0.1 ms a frame,
+its nine-tenths -2.5 ms (22 pairs); the copy runs +0.9 ms (21 pairs, mean -1.9). Noise
+both; on by default, as cheaper by construction. Not taken: their builder skip with ray
+tracing off (61678c5, a module of its own for `XboxBvhBuilder.dll` that leaves the
+title's post-build sizes unwritten) and the "wave" commits measured on Windows.
 
 ## Tools
 

@@ -2803,10 +2803,37 @@ impl HostHeap {
         stale
     }
 
+    /// Gives back the runs `(first, n)` of dynamic slots under one hold of
+    /// the lock, as [`HostHeap::release`] gives back each (leotux 26c0cbf).
+    pub(crate) fn release_many(&self, runs: &[(u32, u32)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut given, mut any) = (0u32, false);
+        for &(first, n) in runs {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+                any = true;
+            }
+        }
+        if any {
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned). The lists give theirs back in runs ([`HostHeap::release_many`]);
+    /// this is the single run's, for the tests.
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg(test)]
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
