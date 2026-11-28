@@ -1245,7 +1245,8 @@ None is a gain here: zocram4cc's -3.0 ms for the one wave (RX 6900 XT, Series S 
 the asking 5.5 ms of their submitting thread) does not show on this card in town. The
 stand-in's pairs are 80 s apart (its bit changes last), so its frame figure is the
 scene's; per draw it costs about 3 %. Defaults: `VICTORY_SPAN_CHUNK` on, the four others
-off; `scripts/play-1080p.sh` sets none of them.
+off in the code; `scripts/play-1080p.sh` turns all four on (the user's choice: neutral in
+town, and the two picture fixes wanted), as runs 276, 278 and 280 had them.
 
 ## Tools
 

@@ -39,6 +39,16 @@
 #                                     scene at 1920x1080 (the fork's pull request 28): at the
 #                                     title's single plane it kept its 4K pixel size, hints and
 #                                     subtitles twice too large. Frame the same (runs 216-219).
+#   VICTORY_ASK_ONE_WAVE=1            a submission's write-watch askings in one parallel wave
+#   VICTORY_SWEEP_ASYNC=1             the periodic sweep on a thread of its own (zocram4cc 4d590bd
+#                                     and afc5840): neutral in town here (run 281), kept on
+#   VICTORY_NAN_SCRUB=1               NaN and infinity in the colours shaders write become 0
+#                                     (VIctory-NVIDIA dbe0895): against black or white blotches
+#                                     spread by bloom and the upscaler; part of the cache's key
+#   VICTORY_AMBIENT_SPECULAR_BOUND=1  the reflections stand-in also where the miss program has
+#                                     no depth of the picture (VIctory-NVIDIA 88e34a4): skin,
+#                                     glasses and eyes no longer mirror the sky there; about 3 %
+#                                     a draw in town (run 281)
 #   FSR 4 `native`                    when AMD's signed amd_fidelityfx_upscaler_dx12.dll is found
 #                                     (FIDELITYFX_DIR, default: Forza Horizon 6's Steam folder):
 #                                     the title's picture made at 1920x1080 and run through PC FSR
@@ -52,9 +62,9 @@
 # by which people away from lamps can be made out at night.
 #   scripts/play-1080p.sh [play.sh options] [KEY=VALUE ...]
 # A KEY=VALUE given here wins over these (VICTORY_PORT_CONSTANTS=0, VICTORY_WC_NO_BACK=0 ...).
-# VICTORY_PORT_CBV=1 has shaders of its own in the cache: the first launch with it translates
-# them as it goes and stutters, unless they were made ahead (warm-set.sh VICTORY_PORT_CBV=1,
-# two minutes: docs/linux-wine.md, Tools).
+# VICTORY_PORT_CBV=1 and VICTORY_NAN_SCRUB=1 have shaders of their own in the cache: the first
+# launch with them translates them as it goes and stutters, unless they were made ahead
+# (warm-set.sh VICTORY_PORT_CBV=1 VICTORY_NAN_SCRUB=1, two minutes: docs/linux-wine.md, Tools).
 # GAME_EXE: the title's executable (default ~/Games/GTA6/game_scarlett_master.exe).
 set -euo pipefail
 
@@ -86,4 +96,5 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CBV=1 \
     VICTORY_FRAME_INTERVAL_MS=16.667 VICTORY_FRAME_INTERVAL_DRAWS=500 VICTORY_CARD_BUFFERS_MIN_KB=64 \
     VICTORY_JOIN_PARTS_DRAWS=500 VICTORY_WC_NO_BACK=1 VICTORY_CARD_TOUCHED=1 VICTORY_UI_PLANE_720=1 VICTORY_WINDOWS_BAR_MB=4096 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_ONCE=1 \
+    VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_NAN_SCRUB=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 \
     "${fsr[@]}" "${settings[@]}"
