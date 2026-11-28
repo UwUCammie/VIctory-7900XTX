@@ -2676,12 +2676,19 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
-            // The host copy holds these very bytes: nothing to upload.
+            let staged = crate::texture::is_staged(resource);
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // But only if that buffer holds the levels THIS slot shows, of
+            // the copy the texture has now: a table draw stages from its own
+            // view's first level, and a slot that shows larger levels of a
+            // copy grown since was taken as uploaded with those levels never
+            // filled (MTrv0/VIctory-AMD-UM 0074263a; noise on faces here).
+            // `VICTORY_TABLED_LEVELS=0`: as before.
+            let tabled = staged && (crate::texture::staged_covers(resource, first) || !tabled_levels());
+            // The host copy holds these very bytes: nothing to upload.
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -5019,3 +5026,11 @@ mod record_hash_tests {
 #[cfg(all(test, feature = "diagnostics"))]
 #[path = "draw/texback_test.rs"]
 mod texback_test;
+
+/// `VICTORY_TABLED_LEVELS=0`: a slot picked by index counts as uploaded by
+/// table draws whenever its texture has a staging buffer, whatever levels
+/// that holds (as before MTrv0/VIctory-AMD-UM 0074263a).
+fn tabled_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"))
+}
