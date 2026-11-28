@@ -1039,9 +1039,156 @@ The frame is the same: 31.6 and 31.8 ms with, 31.6 and 31.4 without. The prompt 
 déplacer / Bouger la caméra" in the prison is at a 1080p interface's size with it, twice that
 without (`sheets/integ/ui-sbs.png` beside the logs). `scripts/play-1080p.sh` sets it.
 
+`VICTORY_STORE_BESIDE=1` and `VICTORY_COPY_BESIDE=1` (zocram4cc/victory-linux-perf measured
+-3.2 ms a frame with both on an RX 7900 XTX): nothing here. In the prison, by turns, two runs
+each: both 31.8 and 31.6 ms, none 31.5 and 31.8, the store alone 31.7 and 31.8 (runs
+223-228). Left off.
+
+A run of 420 s from that save (run 222, scripted keys: W held for 5 s at a time, Enter):
+the cell at 25.5 frames a second (39.2 ms), the submitting thread 33.9 ms, no fault. The
+character did not move: the keys reach the title as keyboard and as the stand-in pad's
+stick, but at that point of the game it did not take them. Free play is not shown yet.
+
+fxceless 1506 and 1507 (AMD's compiler got 64-bit compares wrong where operands share a
+dword, and `v_mad_u64_u32`'s carry where the addend's pair shares a register with a
+factor): 537 of the title's 25,790 shaders translate differently with them
+(`TRANSLATOR_VERSION` 0x4c00_0004). In the prison, by turns: 30.6 and 31.9 ms with, 31.3
+and 31.9 without (runs 230-233); the picture the same at the same moments, brightness 70.1
+against 71.5 (runs 234-235). Taken.
+
+`VICTORY_WINDOWS_BAR_MB=4096` (from zocram4cc/victory-linux-perf, where it gave 45.9 against
+48.3 ms on an RX 6900 XT): the title-memory windows outside buffers lie in the card's memory
+and the CPU writes them through the bus, with no copy to send and no list of changes. In the
+prison, by turns: **28.3 and 28.1 ms a frame with it, 31.7 and 31.4 without** (35.4 frames a
+second against 31.7), the submitting thread 17.3 and 16.4 ms against 21.1 and 21.8, the worst
+report line 31.6 and 33.4 against 33.7 and 37.3 (runs 237-240); the picture the same,
+brightness 71.5 (run 241). The card draws 157 W against 150. `scripts/play-1080p.sh` sets it.
+On a card with less memory than this one's 16 GB it may not fit: windows go there only while
+a fifth of the card's budget is free.
+
+(The executable of runs 222 to 235 marked "linux-wine" or "base" was built before pull
+request 28 was merged: their interface is at the old size. Their times stand, as 28 does not
+change them, runs 216-219.)
+
+### Played into the first mission (run 242, 2026-11-28)
+
+The character was steered live: `VICTORY_KEYS_FILE=<path>` (diagnostics builds) names a
+file the input layer reads again whenever it changes, each line `<keys> <seconds>` (keys
+as `VICTORY_KEYS` names them, several with `+`, `wait <seconds>` for none), held from the
+moment the change is read. A session outside wrote a step, looked at the newest kept
+frames (`VICTORY_CAPTURE_WORLD`, every eighth), and wrote the next. From the save in the
+prison cell: the cell, the objective to approach an inmate, then to go with the guard
+(C.O. Wilson) through the dormitory, the common room, a gate and the corridors; the
+parole office; out of prison; the first mission, the hold-up of a cheque-cashing shop,
+up to its aiming tutorial (the stand-in pad's left trigger did not pass that step).
+Frame by stretch: café cutscene 37.3 ms, prison 31.0, corridors 26.9, shop 44.0 (median
+of report lines); no device lost, nothing in the kernel log. Indoors the characters' eyes
+glow white, and in the shop the player and bright surfaces are blown out to white.
+
 These runs started in the prison: the long run (215) had saved the game's progress there
 (a new save slot at its end). Measured runs from here on are in the prison by day, not the
 night cutscene: their frames are not comparable with the ones above.
+
+### Land before remap in the open world (run 262, 2026-11-28)
+
+VIctory-NVIDIA 631 (a mapping lands its pending writes before it is moved) is on by
+default here; a later fork measured its p90 frame going from 78 to 195 ms with it in the
+open world. `VICTORY_LAND_BEFORE_REMAP` can now be flipped inside a run (`VICTORY_AB`).
+Run 262 (420 s from the save at Jason's boat mission, switched every 10 s, 14 phases a
+side): on, median of medians 28.4 ms, p90 39.5; off, 29.9 ms, p90 45.3. No device lost.
+It stays on.
+
+### The air bound and the smoke flares (run 265, 2026-11-28)
+
+In Jason's first mission the packages are marked by smoke flares; near one, the smoke
+comes out as blocks of saturated pink or red over much of the picture, in grains, not as
+soft smoke. `VICTORY_AMBIENT_AIR` (the air's light bounded by the light around; 1.5 in
+VIctory-NVIDIA's launcher) can now be flipped inside a run (`VICTORY_AB`), and a NaN or
+infinite froxel is zeroed in that pass (DoubleGhosty/cool_fox fae8484 by Dathinel). Run
+265, 15 s a side, standing still by a red flare: the blocks are the same with it on and
+off, so they are not the volumetric air; on, 37.1 ms a frame (median of 17 phases)
+against 33.3 off. It stays off. Not yet known: what makes the flare's particles that
+bright.
+
+### Title memory kept under 128 GiB (VIctory-NVIDIA 1041, run 268)
+
+Shaders reach title memory by address through a directory of 2^21 pages of 64 KiB
+(128 GiB); the XMem range allowed up to 40 bits, so a pool the host placed higher would
+read as 0 (vehicle panels and faces gone; trustno1-coder/VIctory-NVIDIA 1041 by Mumogg, under
+GE-Proton: 9 of 9 bad starts had pools above it). 64-bit requests now stay under 2^37. In
+our runs 262-267 the title's memory never went past 72 GiB, so this guards a start that
+may come rather than one seen. Run 268 (420 s): 29.5 ms a frame, memory up to 65 GiB, no
+page without a copy, `xmem` tests 22 of 22 under Wine.
+
+The in-run switches of 0e193cb2 and 3ff9fde7 broke a build without `diagnostics`
+(`crate::ab` is only there with it); they are behind it now, like the others.
+
+### Thin LTO for the development build (runs 269-270)
+
+zocram4cc's best step (play-fast9, -2.2 ms) joined thin LTO, x86-64-v3 and a Wine with
+`NtGetWriteWatch` outside its lock. x86-64-v3 is here already; the `diag` profile (the one
+the launcher runs) has `lto = false` and 16 codegen units, release has thin LTO and one.
+The `diag` profile with release's (runs 269 and 270, 420 s each, prison): 28.7 against
+29.2 ms a frame, the submitting thread 22.7 against 22.8 ms, preparing 10.8 against 11.0;
+within one pair's noise, for a build of 1 min 41 s instead of 18 s. Left as it is. Their
+Wine change is outside this tree.
+
+### What the refreshes' 4 ms are made of (`VICTORY_PROFILE`, run 271)
+
+Of a frame's ~8,500 copy refreshes in the prison, ~7,600 are known to copy nothing; the
+frame line gives them 4.2 ms of the submitting thread. Three lines elsewhere answer that
+case without walking the write watch's journal (dankxylese/leotux fb14fe9, 3cf376b:
+summaries per 64 MiB, 4 MiB and 64 KiB; pablogonz12/Scarlight 16c494e: a copy's refreshes
+as its runs, not their span; Raptorbk45 fdfb306: no lock for those that copy nothing).
+Sampled every 5 ms for 80 s (run 271, 30.3 ms a frame): the submitting thread is 75 % in
+ntdll, 58.6 % at one address (waiting for its helpers or the card); `Shadow::nothing_new`
+1.5 %, `watch::journal` 0.4 %, the journal's notes 0.2 %; `NtGetWriteWatch` under 4.6 %
+of its stacks. The walk those changes spare is about 2 % of the thread here (~0.5 ms a
+frame); the 4 ms is mostly the thread waiting for the refreshes done beside it. Not
+ported (1,500-2,000 lines in watch.rs, shadow.rs and host.rs, none applying as they are).
+
+### Free roam in a town, from a shared save (runs 272-273, 2026-11-28)
+
+Started from a save another player shared (Gapfels, trustno1-coder/VIctory-NVIDIA issue
+332: the same title id and container names as ours), put in a copy of the data folder
+(`VICTORY_DATA_DIR`); our own save was not touched. This is not story played here: it
+shows what the layer does past the point our own save has reached. Jason by his pick-up
+in a car park, in a town by day: walked round, got into the pick-up, backed out; left
+alone, the title's idle camera took over. Run 272, 30 minutes: no device lost, nothing in
+the kernel log.
+
+Frames there are slower than in the prison: 37 to 48 ms walking or driving (21 to 27 a
+second), 33 ms under the idle camera; run 273 (a scripted walk, sampled every 5 ms, kept
+frames compressed on the submitting thread) 47.3 ms. Against the prison (run 270):
+
+| per frame | prison | town |
+|---|---|---|
+| preparing, the submitting thread | 11.0 ms | 20.2 ms |
+| refreshes in the lists' steps | 4.2 ms | 10.3 ms |
+| waiting for flights | 4 to 6 ms | 11.1 ms |
+| askings of the write watch, all threads | 344, 4.3 ms | 481 to 499, 24 to 29 ms |
+| waiting for the guards, all threads | 2.1 ms | 24.9 ms |
+| changing protections | 1.6 ms | 6.6 ms |
+
+The submitting thread is parked 55.8 % of its samples there too and 4.6 % in
+`NtGetWriteWatch`; the card draws 126 W (159 in the prison). So what was measured as not worth porting in the
+prison (the refreshes' journal walk, run 271; dankxylese/leotux c3089c8, written pages
+asked of Linux's `PAGEMAP_SCAN` without Wine's lock; their guards' later forms) has to be
+measured again here, where the write watch and the guards cost six to twelve times more.
+Not done yet. `tools/gapfels-data.sh` (beside the logs) makes such a data folder.
+
+### Killed lanes go on with their quad (anoyarou d8d7473, runs 267 and 274)
+
+A candidate for the smoke flares' blocks: a pixel program's killed lanes left at once, so
+quad sums read lanes that were gone (NaN or about 65,504 into the scene's colour;
+anoyarou/VIctory-RDNA4-linux d8d7473 by Serph91P). Taken as it is, 13 of the title's
+programs stopped translating (195 refused became 208: glass, mirror and red-dot pixel
+programs at "a constant lane mask", though the change adds no refusal of its own); they
+are translated a second time without the rule (`structure::without_quad_helpers`), and
+195 are refused as before. 4,857 of 25,790 programs change: `TRANSLATOR_VERSION`
+0x4c00_0007. Run 267 (30 minutes, Jason's boat mission) and run 274 (free roam in town,
+46.5 ms a frame as before it): no fault, glass and people drawn as before. Whether the
+flares' blocks are gone is not known: no flare came into view in either run.
 
 ## Tools
 
