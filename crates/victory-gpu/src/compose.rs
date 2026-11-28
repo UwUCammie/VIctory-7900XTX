@@ -269,6 +269,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiles_shaders_and_serializes_root_signature_without_a_device() {
+        use victory_shader::dxbc::{Container, FourCC};
+
+        compile(s!("vs"), s!("vs_5_0")).unwrap();
+        compile(s!("ps"), s!("ps_5_0")).unwrap();
+        let root = root_blob().unwrap();
+        // SAFETY: the blob owns the bytes through the parse and assertion.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(root.GetBufferPointer().cast::<u8>(), root.GetBufferSize())
+        };
+        let container = Container::parse(bytes).unwrap();
+        assert!(container.part(FourCC::RTS0).is_some());
+    }
+
+    #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping display-plane readback: no D3D12 device");
