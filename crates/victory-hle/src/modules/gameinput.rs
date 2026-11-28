@@ -1277,13 +1277,13 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        let mut down: Vec<u8> = keys
+        let down = keys
             .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect();
-        down.extend(live_keys());
-        down
+            .map(|&(_, _, vk)| vk);
+        #[cfg(feature = "diagnostics")]
+        let down = down.chain(live_keys());
+        down.collect()
     }
 
     /// The key of a name as `VICTORY_KEYS` takes it.
