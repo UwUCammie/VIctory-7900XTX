@@ -328,7 +328,8 @@ pub unsafe fn apply_output(base: usize, size: usize) {
 unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        // Set the 720p video configuration only when both display-pool
+        // Set the two-plane video configuration (a 1280x720 or 1920x1080
+        // scene under a 3840x2160 interface) only when both display-pool
         // requirements have been verified and applied. Until then the title
         // may still use its original single-plane settings.
         let separate_ui = ui_plane::requested(
@@ -344,7 +345,7 @@ unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
             }
         };
         if separate_ui {
-            asked.push((&OUTPUT, ui_plane::output_code(), String::from("1280x720 scene, 3840x2160 interface")));
+            asked.push((&OUTPUT, ui_plane::output_code((w, h)), format!("{w}x{h} scene, 3840x2160 interface")));
         } else {
             asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         }
