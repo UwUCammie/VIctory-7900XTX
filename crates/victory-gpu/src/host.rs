@@ -8705,19 +8705,27 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // Up to 32 spans a job (zocram4cc accf864, Some1sm/clankerVI wave
+        // 24b), where theirs are grouped by copy and ours are single ranges:
+        // at least 64 jobs while there are spans for them, so that a short
+        // flush still spreads over the threads.
+        let span_chunk = (spans.len() / 64).clamp(1, 32);
+        let span_chunks = spans.len().div_ceil(span_chunk);
+        crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(chunk) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            let end = ((chunk + 1) * span_chunk).min(spans.len());
+            for (shadow, from, to) in &spans[chunk * span_chunk..end] {
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Self::update(shadow, *from, *to);
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
