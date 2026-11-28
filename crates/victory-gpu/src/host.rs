@@ -540,6 +540,17 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// sweep lets go of is only what nothing holds (no list, flying or not, no
 /// slot), as the list threads already record beside it.
 /// After RAZDA4A XEN (crossducking/RAZDA4A-XEN d16ca9a7d).
+/// Whether a flush's refreshes go up to 32 spans a job (on by default;
+/// `VICTORY_SPAN_CHUNK=0`: one a job, as before; A/B-able by that name).
+fn span_chunked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPAN_CHUNK") {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_SPAN_CHUNK").is_none_or(|v| v != "0"));
+    *ON
+}
+
 fn sweep_async() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SWEEP_ASYNC") {
@@ -8762,7 +8773,7 @@ impl Batch {
         // 24b), where theirs are grouped by copy and ours are single ranges:
         // at least 64 jobs while there are spans for them, so that a short
         // flush still spreads over the threads.
-        let span_chunk = (spans.len() / 64).clamp(1, 32);
+        let span_chunk = if span_chunked() { (spans.len() / 64).clamp(1, 32) } else { 1 };
         let span_chunks = spans.len().div_ceil(span_chunk);
         crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
