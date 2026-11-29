@@ -1658,6 +1658,42 @@ changes.
 
 Not looked at: ten threads; a 16-core processor.
 
+### Cheaper list calls: the fork's pull request 46 (UwUCammie, runs 332-334, 2026-11-29)
+
+2,813 lines in `victory-gpu` alone: descriptor views read without their lock
+(`VICTORY_VIEWS_LOCK_FREE`), a draw's dynamic table copied and its old views retired in
+batches (`VICTORY_TABLE_BATCH`), a list's views kept from one recording to the next
+(`VICTORY_LIST_VIEWS_KEEP`), host vertex, index, root-view and root-constant binds left
+out when they are the same again (`VICTORY_BIND_CACHE`), a cache of reservations for the
+write watch's askings (`VICTORY_ASK_RESERVATION`, `VICTORY_ASK_GAP_KB`), preludes from a
+pool (`VICTORY_PRELUDE_POOL`), a copy's ranges read without its lock, smaller fresh
+tables; all on by default, `=0` each for what was there before. Merged onto this branch
+in a worktree, town as above, the translating threads on their complex:
+
+- What a list call translated takes (the log's "list calls translated", read from 150 s;
+  `thin-ab.py`, Tools): **2.87 microseconds with it (run 333) and
+  3.24 without (run 334**, the run after it; runs 326, 327, 331: 3.22 to 3.28). In run
+  332, its switches by turns: 3.10 with `VICTORY_VIEWS_LOCK_FREE` and
+  `VICTORY_TABLE_BATCH` both off, 3.06 with the first, 2.96 with the second, 2.94 with
+  both: the batches are half of it, and what has no switch the other half.
+- The frame: neither switch shows in it by turns (run 332, 8 or 9 phases of each of the
+  four: -0.05 ± 0.27 ms for the batches, +0.01 ± 0.27 for the views). Run against run at
+  the same draws (each run's 5 s lines fitted on the draws and the build): -0.67 ± 0.33
+  ms a frame for runs 332 and 333 against six runs of the branch before (325 to 327, 330,
+  331, 334), -1.26 ± 0.62 for run 333 against run 334 alone. At 6,800 draws 27.2 and 27.9
+  ms with it, 27.8 to 28.6 without: about one frame a second (2.4 to 4.4 %; its author
+  measured -3.4 % on an RX 7900 XT).
+- No submission refused, no device lost, no amdgpu timeout. In run 333's frame 2048 (the
+  hero from the side, before the walk) his cheek has a bright patch that the same frame
+  of runs 327, 330, 331 and 332 does not have; textures still come in at that moment
+  (the pick-up is black in run 327's). Not looked into.
+
+Merged (70a489cc). `victory-gpu`'s unit tests under Wine with it: 497 pass and 7 fail,
+all of them among those that failed before ("The unit tests under Wine after these
+changes": the three of `watch`, `descriptor::host`, `host::stamps`, `timeline::report`,
+and `indirect`'s wide dispatches). `host::stamps`' one is the card's clock above: a
+submission's times not within the PC's own.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
@@ -1681,6 +1717,8 @@ In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Py
   switches (the frame follows the scene's draws, which change from phase to phase): each
   switch's milliseconds with their standard error, and the pairs of neighbouring phases
   that differ by one switch.
+- `thin-ab.py <log> [from]`: the microseconds a translated list call takes, by what
+  `VICTORY_AB` had on (or over the whole run).
 - `pin-turns.sh <log>` (as `SIDE=pin-turns.sh` of a batch line with
   `VICTORY_AB=10,VICTORY_NOTHING`): in every other phase the submitting thread has one core
   to itself, set from outside with `taskset`.
