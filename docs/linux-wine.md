@@ -1468,6 +1468,49 @@ and not this.
   with this: `flicker.py`'s score by phase in run 301 is 0.83 % of the picture alone and
   0.82 % with it. That was another fault: the next section.
 
+### Trees that came and went with renderer patch 1 (`VICTORY_COPIES_FROM_PLACE`, runs 300-310)
+
+In the boat mission's cutscene (from a copy of our save; the pan over the mangrove some 253 s
+after the launch, "À te contrôler") whole trees and bushes dropped out and came back from
+one frame to the next, bare trees stood where green ones do, and a palm of the next shot
+was there every other frame. Looked at in frames kept two apart (`VICTORY_CAPTURE_WORLD_ALSO`),
+one run each:
+
+| Run | Setting | The pan |
+|---|---|---|
+| 300, 301 | `VICTORY_ORDER_EPOCHS` (kept 8 and 4 apart) | trees come and go |
+| 302 | the clamps alone (`VICTORY_ORDER_EPOCHS=0`) | the same, most trees of the left gone in one frame |
+| 304 | alone, and `VICTORY_CLAMP_SYNC=0` (the waits Windows has) | the same |
+| 305 | `--safe`, `VICTORY_RELAY=0 VICTORY_LATE_WAIT=0`, no frame interval, no joined parts (15 frames a second, kept 8 apart) | the bare tree and few others in one of three frames |
+| 306, 310 | `VICTORY_PORT_CONSTANTS` off (kept 4 and 8 apart) | every tree in all 13 frames |
+| 307 | `VICTORY_COPIES_FROM_PLACE` | whole in the first 9 frames kept, the left trees gone in the next 5, then whole; the next shot whole |
+| 308 | the same, with the check of every record read from a pass | whole but for one frame |
+
+So under Wine main's order did not hold the trees (on Windows it did, run pop-14: not
+looked into from here), and neither the waits, the joined parts nor the relay are it. With
+the patch off the log's "title buffer copies at their place in the lists" says 25 a frame,
+all 25 "out of what shaders wrote"; with it on, 1 of 25. `place_copy`
+(`crates/victory-gpu/src/host/place.rs`) took a source in place for memory shaders do not
+write (it has no host copy to say so) and had the card copy from upload memory filled with
+the source's bytes when the list was submitted: before the card had run the passes that
+write them, so what the title's culling leaves for its draws arrived a submission late or
+half written. Now the card copies out of the memory in place, at the copy's place in the
+list (`VICTORY_COPIES_FROM_PLACE`, on under Wine; `=0`: as before, switchable in a run with
+`VICTORY_AB`; on Windows only where it is set to 1). A source in place that the title's CPU
+writes is thereby read when the card runs the copy, not at submission, as on the console.
+
+- Town, run 309 (360 s read from 150 s, `VICTORY_AB=10,VICTORY_COPIES_FROM_PLACE`, with the
+  passes for several on): 29.9 ms a frame with it, 29.8 without (11 phases each): no cost.
+  The whole run 30.5 ms a frame (32.8 a second; run 290: 39.6), no submission refused, no
+  device lost in runs 300 to 310.
+- Run 308's check (`VICTORY_ORDER_EPOCHS_CHECK=1 VICTORY_ORDER_EPOCHS_CHECK_ALL=1`: every
+  record read from a pass for several, host copies' too): 4,157 a frame compared, none
+  differs.
+- What is left: at one point of the pan (where the subtitle changes) the trees of the left
+  are gone for one frame (run 308) to some ten (run 307). Not known: whether it is there
+  with the patch off (the frames kept of runs 306 and 310 are too far apart to say), and
+  whether it is the title's own loading of that stretch of mangrove.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
