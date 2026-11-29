@@ -4315,7 +4315,48 @@ impl Shadow {
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
+        // A range taken whole since (`ranged`): every page of it was taken,
+        // so only the pages written can be stale; those alone are looked at
+        // instead of every page of a buffer of hundreds of MB
+        // (trustno1-coder/VIctory-NVIDIA#2049, Rixnei's 72a2debd;
+        // `VICTORY_STALE_SPARSE=0`: every page, as before).
+        let sparse = ranged > 0 && crate::toggled!("VICTORY_STALE_SPARSE");
+        if sparse {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let mut span: Option<(usize, usize)> = None;
+            for &(page, write) in written {
+                if page < from / PAGE {
+                    continue;
+                }
+                if page > last {
+                    break;
+                }
+                let at = &mut copied.pages[page - base];
+                let taken = (*at).max(ranged);
+                if write <= taken {
+                    continue;
+                }
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                again_at.push((page, taken));
+                span = match span {
+                    Some((first, next)) if next == page => Some((first, page + 1)),
+                    Some((first, next)) => {
+                        runs.push(((first * PAGE).max(from), (next * PAGE).min(to), true));
+                        Some((page, page + 1))
+                    }
+                    None => Some((page, page + 1)),
+                };
+            }
+            if let Some((first, next)) = span {
+                runs.push(((first * PAGE).max(from), (next * PAGE).min(to), true));
+            }
+        }
+        // (Empty when the written pages were looked at above.)
+        #[allow(clippy::reversed_empty_ranges)]
+        let pages = if sparse { 1..=0 } else { from / PAGE..=last };
+        for page in pages {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
