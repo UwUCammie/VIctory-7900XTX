@@ -3035,6 +3035,11 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        // Inside a table being made ([`copies_begin`]): copied with the
+        // table's others in one `CopyDescriptors` call.
+        if !self.sampler && TABLE_BATCH.with(|b| b.borrow_mut().copy(self.cpu(to).ptr, from.ptr)) {
+            return;
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -3044,6 +3049,8 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(from) = null_desc(0) {
+            self.copy_from(index, from);
         } else {
             null_view(self.at(index));
             self.put(index);
@@ -3076,8 +3083,12 @@ impl HostHeap {
             && made.load(Relaxed)
             && made.swap(false, Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(from) = null_desc(1) {
+                self.copy_from(self.raw + index, from);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -3104,7 +3115,7 @@ impl HostHeap {
             prev
         };
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            retire(old);
         }
     }
 
@@ -3133,7 +3144,7 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            retire(old);
         }
     }
 
@@ -6667,6 +6678,222 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+}
+
+/// Static non-shader-visible CPU descriptors for null views so [`HostHeap::make_null`]
+/// and [`HostHeap::clear_twin`] copy directly (and batch into [`TABLE_BATCH`]) instead
+/// of calling `CreateShaderResourceView` + `CopyDescriptorsSimple` every time.
+/// Slot 0: null 2D texture SRV (`null_view`). Slot 1: null raw buffer SRV (`null_buffer_view`).
+fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    struct NullDescs {
+        start: usize,
+        step: usize,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: non-shader-visible CPU descriptor heap is read-only after init.
+    unsafe impl Send for NullDescs {}
+    // SAFETY: as above.
+    unsafe impl Sync for NullDescs {}
+    static NULLS: std::sync::OnceLock<Option<NullDescs>> = std::sync::OnceLock::new();
+    let nulls = NULLS
+        .get_or_init(|| {
+            let host = host()?;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain non-shader-visible CPU heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: plain heap queries.
+            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
+                as usize;
+            null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start });
+            null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step });
+            Some(NullDescs { start, step, _heap: heap })
+        })
+        .as_ref()?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: nulls.start + which as usize * nulls.step,
+    })
+}
+
+/// Whether descriptor copies and resource retirements for a fresh dynamic table
+/// are batched into one `CopyDescriptors` call and one retirement lock
+/// (`VICTORY_TABLE_BATCH=0` disables; on by default).
+pub(crate) fn table_batch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TABLE_BATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_BATCH").is_none_or(|v| v != "0"))
+}
+
+#[derive(Default)]
+struct TableBatch {
+    on: bool,
+    copies: Vec<(usize, usize)>,
+    retired: Vec<ID3D12Resource>,
+    to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    to_sizes: Vec<u32>,
+    from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    from_sizes: Vec<u32>,
+}
+
+impl TableBatch {
+    #[inline]
+    fn copy(&mut self, to: usize, from: usize) -> bool {
+        if self.on {
+            self.copies.push((to, from));
+        }
+        self.on
+    }
+}
+
+thread_local! {
+    static TABLE_BATCH: std::cell::RefCell<TableBatch> = std::cell::RefCell::new(TableBatch::default());
+}
+
+fn retire(old: ID3D12Resource) {
+    let old = TABLE_BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.on {
+            b.retired.push(old);
+            None
+        } else {
+            Some(old)
+        }
+    });
+    if let Some(old) = old {
+        crate::host::retire_resource(old);
+    }
+}
+
+/// RAII guard for a fresh dynamic table: flushes batched descriptor copies and
+/// retired resources on drop.
+pub(crate) struct TableBatchGuard {
+    active: bool,
+}
+
+impl Drop for TableBatchGuard {
+    fn drop(&mut self) {
+        if self.active {
+            copies_flush();
+        }
+    }
+}
+
+/// Begins batching [`HostHeap::copy_from`] and resource retirements for a
+/// dynamic table on this thread; flushes when the returned guard drops.
+pub(crate) fn copies_begin() -> TableBatchGuard {
+    if table_batch() {
+        TABLE_BATCH.with(|b| b.borrow_mut().on = true);
+        TableBatchGuard { active: true }
+    } else {
+        TableBatchGuard { active: false }
+    }
+}
+
+fn fill_ranges(
+    step: usize,
+    ptrs: impl Iterator<Item = usize>,
+    starts: &mut Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    sizes: &mut Vec<u32>,
+) {
+    starts.clear();
+    sizes.clear();
+    for ptr in ptrs {
+        match (starts.last(), sizes.last_mut()) {
+            (Some(last), Some(size)) if last.ptr + *size as usize * step == ptr => *size += 1,
+            _ => {
+                starts.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr });
+                sizes.push(1);
+            }
+        }
+    }
+}
+
+fn copies_flush() {
+    let (mut copies, mut retired, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
+        TABLE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.on = false;
+            (
+                std::mem::take(&mut b.copies),
+                std::mem::take(&mut b.retired),
+                std::mem::take(&mut b.to_starts),
+                std::mem::take(&mut b.to_sizes),
+                std::mem::take(&mut b.from_starts),
+                std::mem::take(&mut b.from_sizes),
+            )
+        });
+    if !copies.is_empty()
+        && let Some(host) = host()
+    {
+        static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // SAFETY: a plain query.
+        let step = *STEP.get_or_init(|| unsafe {
+            host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize
+        });
+        fill_ranges(step, copies.iter().map(|c| c.0), &mut to_starts, &mut to_sizes);
+        fill_ranges(step, copies.iter().map(|c| c.1), &mut from_starts, &mut from_sizes);
+        // SAFETY: slots of our view heaps and non-shader-visible CPU descriptor heaps;
+        // equal total descriptor count on both sides.
+        unsafe {
+            host.device.CopyDescriptors(
+                to_starts.len() as u32,
+                to_starts.as_ptr(),
+                Some(to_sizes.as_ptr()),
+                from_starts.len() as u32,
+                from_starts.as_ptr(),
+                Some(from_sizes.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+    if !retired.is_empty() {
+        crate::host::retire_resources(retired.drain(..));
+    }
+    copies.clear();
+    retired.clear();
+    TABLE_BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.copies.capacity() < copies.capacity() {
+            b.copies = copies;
+        }
+        if b.retired.capacity() < retired.capacity() {
+            b.retired = retired;
+        }
+        if b.to_starts.capacity() < to_starts.capacity() {
+            b.to_starts = to_starts;
+        }
+        if b.to_sizes.capacity() < to_sizes.capacity() {
+            b.to_sizes = to_sizes;
+        }
+        if b.from_starts.capacity() < from_starts.capacity() {
+            b.from_starts = from_starts;
+        }
+        if b.from_sizes.capacity() < from_sizes.capacity() {
+            b.from_sizes = from_sizes;
+        }
+    });
+}
+
+#[cfg(test)]
+mod table_batch_tests {
+    use super::fill_ranges;
+
+    #[test]
+    fn fill_ranges_coalesces_adjacent_handles() {
+        let mut starts = Vec::new();
+        let mut sizes = Vec::new();
+        fill_ranges(32, [100, 132, 164, 500, 532, 100].into_iter(), &mut starts, &mut sizes);
+        let got: Vec<(usize, u32)> = starts.iter().map(|h| h.ptr).zip(sizes.iter().copied()).collect();
+        assert_eq!(got, vec![(100, 3), (500, 2), (100, 1)]);
+    }
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

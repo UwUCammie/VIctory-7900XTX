@@ -27,9 +27,11 @@ use crate::pipeline::host::HostPipeline;
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
-    // Direct entries can interleave slots. Preserve their declaration order
-    // when recording resource reads, writes, and transitions.
-    direct: Vec<(usize, usize)>,
+    // Entries outside constant-buffer groups can be direct. Keep them in
+    // declaration order for resource reads, writes, and transitions.
+    direct: Box<[UsedResource]>,
+    // Total table declarations, part of the fresh-table reader key.
+    declaration_count: usize,
 }
 
 struct TableGroup {
@@ -50,6 +52,7 @@ impl TablePlan {
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
             .collect();
+        let declaration_count = slots.len();
         slots.sort_unstable();
         slots.dedup();
         let mut groups: Vec<_> = slots
@@ -64,7 +67,6 @@ impl TablePlan {
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
             .collect();
-        let mut direct = Vec::new();
         for &u in used.iter().filter(|u| u.root == RootType::Table) {
             let i = slots
                 .binary_search(&u.slot)
@@ -73,17 +75,27 @@ impl TablePlan {
             group.has_cbv |= u.kind == ResourceType::Cbv;
             group.has_uav |= u.kind == ResourceType::Uav;
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
-            direct.push((i, group.entries.len()));
             group
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
         }
+        let mut has_cbv = [false; 256];
         for group in &mut groups {
+            has_cbv[usize::from(group.slot)] = group.has_cbv;
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
-        Self { groups, direct }
+        let direct = used
+            .iter()
+            .copied()
+            .filter(|u| u.root == RootType::Table && !has_cbv[usize::from(u.slot)])
+            .collect();
+        Self {
+            groups,
+            direct,
+            declaration_count,
+        }
     }
 }
 
@@ -94,6 +106,15 @@ impl TableGroup {
             .binary_search_by_key(&descriptor, |item| item.0)
             .ok()?;
         Some(&self.entries[self.by_descriptor[i].1])
+    }
+
+    /// Walk the whole snapshot, including holes a shader may address dynamically.
+    fn snapshot_slots(&self, count: u32) -> impl Iterator<Item = (u32, Option<&UsedResource>)> {
+        let mut declared = self.by_descriptor.iter().copied().peekable();
+        (0..count).map(move |slot| {
+            let entry = declared.next_if(|&(k, _)| k == slot).map(|(_, i)| &self.entries[i]);
+            (slot, entry)
+        })
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
@@ -3745,10 +3766,9 @@ impl State {
                 );
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        for u in &plan.direct {
+            if !selected_slot(&fresh, u.slot) {
+                self.table_entry(list, u, compute);
             }
         }
         let mut made = Few::default();
@@ -3819,7 +3839,7 @@ impl State {
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = (std::ptr::from_ref(plan) as usize, plan.declaration_count, STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -3887,8 +3907,16 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                if n <= 64 {
+                    for k in 0..n {
+                        host.slot_tabled(title + k);
+                    }
+                } else {
+                    for &(k, _) in &group.by_descriptor {
+                        if k < n {
+                            host.slot_tabled(title + k);
+                        }
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -3898,9 +3926,12 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // Batch descriptor copies (`copy_from` / static null copies) and slot
+            // resource retirements across the whole dynamic table snapshot.
+            let _table_batch = crate::descriptor::host::copies_begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
-            for k in 0..n {
+            for (k, used) in group.snapshot_slots(n) {
                 let index = first + k;
                 let handle = table + u64::from(k) * 32;
                 // (What shaders ask of a typed view in a table: its kind.)
@@ -3919,8 +3950,7 @@ impl State {
                     if dynamic_view_fast {
                         host.dynamic_word_raw(index, listed.word);
                     }
-                    let kind = group
-                        .entry(k)
+                    let kind = used
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.tabled);
@@ -3955,7 +3985,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
                 let view = crate::descriptor::view(handle);
                 if dynamic_view_fast {
                     host.dynamic_word(index, view.as_ref());
@@ -5139,6 +5168,60 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn snapshot_slots_preserve_holes_and_the_first_declaration() {
+        use super::{ResourceType, RootType, TablePlan, UsedResource};
+        let resource = |slot: u32, kind| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: slot * 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let used = [
+            resource(64, ResourceType::Srv),
+            resource(2, ResourceType::Cbv),
+            resource(64, ResourceType::Uav),
+            resource(0, ResourceType::Uav),
+        ];
+        let plan = TablePlan::new(&used, &[]);
+        let group = &plan.groups[0];
+        for count in [0, 1, 64, 65, 100] {
+            let expected: Vec<_> = (0..count).map(|k| (k, group.entry(k))).collect();
+            assert_eq!(group.snapshot_slots(count).collect::<Vec<_>>(), expected);
+        }
+        assert_eq!(group.entry(64), Some(&used[0]));
+    }
+
+    #[test]
+    fn direct_plan_preserves_interleaved_declarations_and_skips_whole_cbv_groups() {
+        use super::{ResourceType, RootType, TablePlan, UsedResource};
+        let entry = |slot, kind, offset| UsedResource {
+            kind,
+            slot,
+            root: RootType::Table,
+            table_offset_dwords: offset,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+        };
+        let a = entry(255, ResourceType::Srv, 0);
+        let b = entry(64, ResourceType::Uav, 8);
+        let later_cbv = entry(255, ResourceType::Cbv, 8);
+        let c = entry(0, ResourceType::Srv, 0);
+        let root_view = UsedResource {
+            root: RootType::Descriptor,
+            ..b
+        };
+        let plan = TablePlan::new(&[a, b, c, later_cbv, root_view, b], &[]);
+        assert_eq!(&*plan.direct, &[b, c, b]);
+        assert_eq!(plan.declaration_count, 5);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
