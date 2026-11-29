@@ -3267,7 +3267,23 @@ pub(crate) fn let_go_idle() {
                 .collect();
             window_victims(&entries, keep)
         };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        if !victims.is_empty() {
+            // Invalidate TLS `FOUND_RANGES` / `FOUND` caches holding `Weak<Shadow>`
+            // for loose windows before checking `strong_count == 1` and removing.
+            BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        victims
+            .into_iter()
+            .filter_map(|i| {
+                let key = eligible[i].1;
+                if map.get(&key).is_some_and(|s| Arc::strong_count(s) == 1) {
+                    map.remove(&key)
+                } else {
+                    None
+                }
+            })
+            .collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5452,8 +5468,12 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     map
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
+/// How often [`BUFFERS`] (or [`LOOSE`] removals) was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// High-water mark of registered buffer lengths in [`BUFFERS`], used to bound
+/// backward scans when caching non-overlapping [`LOOSE`] windows in `FOUND_RANGES`.
+static LONGEST_BUFFER: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic generation bumped whenever [`BUFFERS`] is modified.
 #[inline]
@@ -5464,9 +5484,8 @@ pub(crate) fn buffers_changed() -> u64 {
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 /// MRU safe-range entries a thread remembers (`VICTORY_FIND_RANGE`): covers
-/// thousands of distinct sub-ranges (such as per-draw CBVs) inside the same
-/// title buffer without missing the exact `(address, len)` cache.
-const FOUND_RANGES_MOST: usize = 8;
+/// active title buffers and loose windows without falling back to `BUFFERS` BTreeMap walks.
+const FOUND_RANGES_MOST: usize = 32;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -5492,6 +5511,7 @@ struct FoundRange {
     limit: u64,
     end: u64,
     changed: u64,
+    is_loose: bool,
     in_place: Option<InPlaceMeta>,
     shadow: std::sync::Weak<Shadow>,
 }
@@ -5528,12 +5548,16 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = if find_range() {
         FOUND_RANGES.with(|f| {
             let mut f = f.borrow_mut();
-            let pos = f
-                .iter()
-                .position(|r| r.changed == changed && address >= r.start && address < r.limit && end <= r.end)?;
+            let pos = f.iter().position(|r| {
+                r.changed == changed
+                    && (!r.is_loose || len > 1)
+                    && address >= r.start
+                    && address < r.limit
+                    && end <= r.end
+            })?;
             let got = f[pos].shadow.upgrade()?;
             if pos > 0 {
-                f[..=pos].rotate_right(1);
+                f.swap(pos, pos - 1);
             }
             Some(got)
         })
@@ -5550,7 +5574,22 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+        return None;
+    }
+    if shadow.window {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+    }
+    Some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5582,15 +5621,19 @@ pub(crate) fn with_in_place<R>(
         if ranges.first().is_some_and(|r| r.changed != changed) {
             ranges.retain(|r| r.changed == changed);
         }
-        let pos = ranges
-            .iter()
-            .position(|r| r.changed == changed && address >= r.start && address < r.limit && end <= r.end)?;
+        let pos = ranges.iter().position(|r| {
+            r.changed == changed
+                && (!r.is_loose || len > 1)
+                && address >= r.start
+                && address < r.limit
+                && end <= r.end
+        })?;
         let ip = ranges[pos].in_place.as_ref()?;
         let gpu = ip.gpu + (address - ip.shadow_start);
         let left = (ip.shadow_start + ip.shadow_len).saturating_sub(address);
         let out = f(&ip.buffer, ip.buf_base, ip.buf_width, gpu, left);
         if pos > 0 {
-            ranges[..=pos].rotate_right(1);
+            ranges.swap(pos, pos - 1);
         }
         Some(out)
     })
@@ -5598,7 +5641,7 @@ pub(crate) fn with_in_place<R>(
 
 /// Remembers a safe sub-range `[start, limit)` (with entry ending at `end`)
 /// while `changed` was the count.
-fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+fn remember_range(start: u64, limit: u64, end: u64, changed: u64, is_loose: bool, shadow: &Arc<Shadow>) {
     let in_place = shadow.in_place().then(|| {
         // SAFETY: live D3D12 buffer owned by `shadow`.
         let (buf_base, buf_width) = unsafe { (shadow.buffer.GetGPUVirtualAddress(), shadow.buffer.GetDesc().Width) };
@@ -5618,17 +5661,18 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<S
         }
         if let Some(pos) = f.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
             f[pos].changed = changed;
+            f[pos].is_loose = is_loose;
             f[pos].in_place = in_place;
             f[pos].shadow = Arc::downgrade(shadow);
             if pos > 0 {
-                f[..=pos].rotate_right(1);
+                f.swap(pos, pos - 1);
             }
             return;
         }
         if f.len() == FOUND_RANGES_MOST {
             f.pop();
         }
-        f.insert(0, FoundRange { start, limit, end, changed, in_place, shadow: Arc::downgrade(shadow) });
+        f.insert(0, FoundRange { start, limit, end, changed, is_loose, in_place, shadow: Arc::downgrade(shadow) });
     });
 }
 
@@ -5638,6 +5682,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    LONGEST_BUFFER.fetch_max(len, Ordering::Release);
     buffers().insert(
         (start, resource),
         Entry {
@@ -5779,7 +5824,20 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        let mut prev_end = 0u64;
+        let mut last_start = 0u64;
+        let mut scanned = 0usize;
+        let mut hit = None;
+        for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+            scanned += 1;
+            last_start = k.0;
+            if e.end >= end {
+                hit = Some((k, e));
+                break;
+            }
+            prev_end = prev_end.max(e.end);
+        }
+        match hit {
             // The copy is made already (nearly always).
             Some((key, Entry { end: entry_end, shadow: Some(shadow) })) => {
                 if quick {
@@ -5792,7 +5850,7 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
                             .next()
                             .map(|(nk, _)| nk.0);
                         if next != Some(key.0) {
-                            remember_range(key.0, next.unwrap_or(u64::MAX), *entry_end, changed, shadow);
+                            remember_range(key.0, next.unwrap_or(u64::MAX), *entry_end, changed, false, shadow);
                             ranged = true;
                         }
                     }
@@ -5804,8 +5862,29 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
             }
             Some(_) => {}
             None => {
+                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                let cache_loose = quick && find_range() && len > 1 && !(any && fine());
+                let next_start = if cache_loose {
+                    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                        .next()
+                        .map_or(u64::MAX, |(nk, _)| nk.0)
+                } else {
+                    0
+                };
                 drop(map);
-                return loose(address, end, len <= 1, any, reach);
+                let shadow = loose(address, end, len <= 1, any, reach)?;
+                if cache_loose {
+                    let complete = scanned < 64
+                        || address.saturating_sub(last_start) >= LONGEST_BUFFER.load(Ordering::Acquire);
+                    let r_start = if complete { shadow.start.max(prev_end) } else { address };
+                    let r_end = (shadow.start + shadow.len).min(next_start);
+                    if complete && address >= r_start && end <= r_end && BUFFERS_CHANGED.load(Ordering::SeqCst) == changed {
+                        remember_range(r_start, r_end, r_end, changed, true, &shadow);
+                    } else if BUFFERS_CHANGED.load(Ordering::SeqCst) == changed {
+                        remember(address, len, changed, &shadow);
+                    }
+                }
+                return Some(shadow);
             }
         }
     }
