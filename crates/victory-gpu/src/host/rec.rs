@@ -42,13 +42,25 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList7` for enhanced barriers so hot-path
+    /// clamps do not `QueryInterface` thousands of times per frame.
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
+        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    }
+
+    /// The cached `ID3D12GraphicsCommandList7`, with held barriers flushed first.
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list7.as_ref()
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.

@@ -443,6 +443,7 @@ const COMPUTE: Scope = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS
 /// Indirect executions reading their arguments.
 const READ: Scope = (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
 /// `l`'s newer interface if the clamps' waits are to be narrow ([`narrow`]).
+#[cfg(test)]
 fn narrow_list(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
     if narrow() { windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(l).ok() } else { None }
 }
@@ -483,7 +484,8 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let l7 = if narrow() { list.list.list7() } else { None };
+    let recorded = record_clamp_with(c, &list.list, l7, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -495,10 +497,27 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    let narrow = narrow_list(l);
+    record_clamp_with(c, l, narrow.as_ref(), (dst, before), budget, (src, src_offset), count, (kind, stride, records), ahead)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    narrow: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -579,10 +598,9 @@ fn record_clamp_as(
     let skip = usize::from(!waits);
     // Under Wine ([`narrow`]): the same two waits, each for what it waits
     // for and no more.
-    let narrow = narrow_list(l);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        match &narrow {
+        match narrow {
             // The compute passes before it; and, where an execution of this
             // recording has read the scratch buffer, that one too.
             Some(l7) if before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT => {
@@ -602,7 +620,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        match &narrow {
+        match narrow {
             // Our dispatch, before the execution reads what it stored.
             Some(l7) => wait(l7, COMPUTE, READ),
             None => l.ResourceBarrier(&second[skip..]),
@@ -662,7 +680,8 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let l7 = if narrow() { list.list.list7() } else { None };
+    batch::record_with(c, &list.list, l7, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
