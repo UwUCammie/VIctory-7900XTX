@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod slab;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1370,11 +1371,14 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        slab::set(i, &view, self.list[i as usize].1);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        slab::set(i, &view, 1);
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -1649,6 +1653,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        slab::set_generation(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1660,6 +1665,11 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if slab::on()
+                && let Some(hit) = slab::get(i, generation)
+            {
+                return hit;
+            }
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
@@ -1676,6 +1686,26 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             }
         }
         _ => None,
+    }
+}
+
+/// Whether the view record `words` still names a live view (lock-free fast path).
+pub(crate) fn record_alive(words: [u32; 3]) -> bool {
+    if words[0] != VIEW_TAG {
+        return false;
+    }
+    let (i, generation) = (words[1], words[2]);
+    match generation >> KIND_SHIFT {
+        0 => {
+            if slab::on()
+                && let Some(ok) = slab::alive(i, generation)
+            {
+                return ok;
+            }
+            views_read().list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+        }
+        CONSTANT | PLACED => true,
+        _ => false,
     }
 }
 

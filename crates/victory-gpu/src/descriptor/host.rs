@@ -3109,13 +3109,35 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                views.index.clear();
-                views.entries.clear();
+                let frame = crate::frame::current();
+                let buf_gen = crate::shadow::buffers_changed();
+                let tex_gen = crate::resource::texture_changes();
+                let keep = list_views_keep()
+                    && frame.saturating_sub(views.cleared_frame) < 40
+                    && views.buf_gen == buf_gen
+                    && views.tex_gen == tex_gen
+                    && (2 * views.entries.len() as u32) < ListViews::SLOTS.saturating_sub(512);
+                if !keep {
+                    views.index.clear();
+                    views.entries.clear();
+                    views.cleared_frame = frame;
+                    views.buf_gen = buf_gen;
+                    views.tex_gen = tex_gen;
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
             let key = list_view_key(words);
-            let made = if let Some(&entry_idx) = views.index.get(&key) {
-                &views.entries[entry_idx as usize]
+            let entry_idx = if let Some(&entry_idx) = views.index.get(&key) {
+                let entry = &mut views.entries[entry_idx as usize];
+                if entry.recording != recording {
+                    if !super::record_alive(words) {
+                        return None;
+                    }
+                    entry.recording = recording;
+                    entry.listed.ready = (0, 0, false);
+                    entry.listed.tabled = None;
+                }
+                entry_idx as usize
             } else {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.entries.len() as u32;
@@ -3134,10 +3156,11 @@ impl HostHeap {
                     tabled: None,
                 };
                 let entry_idx = views.entries.len() as u32;
-                views.entries.push(ListView { view, at, twin, kept, listed });
+                views.entries.push(ListView { recording, view, at, twin, kept, listed });
                 views.index.insert(key, entry_idx);
-                &views.entries[entry_idx as usize]
+                entry_idx as usize
             };
+            let made = &views.entries[entry_idx];
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -6801,6 +6824,7 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    recording: u64,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
@@ -7042,6 +7066,9 @@ fn list_view_key(words: [u32; 3]) -> (u64, u32) {
 
 struct ListViews {
     recording: u64,
+    cleared_frame: u64,
+    buf_gen: u64,
+    tex_gen: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7051,7 +7078,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 32768;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7069,6 +7096,9 @@ impl ListViews {
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             Some(ListViews {
                 recording: 0,
+                cleared_frame: 0,
+                buf_gen: 0,
+                tex_gen: 0,
                 heap,
                 step,
                 start,
@@ -7115,4 +7145,11 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether per-thread [`ListViews`] descriptors persist across command-list
+/// recordings when no buffer shadow or texture host copy changed
+/// (`VICTORY_LIST_VIEWS_KEEP=0`: clear on every recording).
+fn list_views_keep() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_KEEP")
 }

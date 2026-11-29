@@ -402,6 +402,17 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Monotonic counter bumped whenever a texture's host copy is created, grown,
+/// or evicted so persistent descriptor caches can invalidate cheaply.
+#[cfg(windows)]
+static TEXTURE_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn texture_changes() -> u64 {
+    TEXTURE_CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
@@ -1531,6 +1542,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
+        TEXTURE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1856,6 +1868,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         *made = Some((host, twin));
         r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
+        TEXTURE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2374,6 +2387,7 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
+                TEXTURE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
                 made.take()
             } else {
                 None
