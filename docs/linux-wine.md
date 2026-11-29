@@ -1510,6 +1510,42 @@ writes is thereby read when the card runs the copy, not at submission, as on the
   are gone for one frame (run 308) to some ten (run 307). Not known: whether it is there
   with the patch off (the frames kept of runs 306 and 310 are too far apart to say), and
   whether it is the title's own loading of that stretch of mangrove.
+- A hint, from VIctory-NVIDIA's code (main with its pull request 2455, and this change ported
+  as `VICTORY_COPIES_FROM_PLACE=1`; worktree branch `copies-from-place`, not proposed), boat
+  mission with port 1 on, about 12 frames a second, every second frame kept:
+  - Run 311, without the change: "1.0 of 20" copies out of what shaders wrote. The mangrove
+    shot stands from its first frame on.
+  - Run 312, with the change: "20 of 20". The shot's first frame (5374) has the left trees
+    gone and a dead tree, and it stands from the next one kept on.
+  - Their code does not show the defect this fixes here, and with the change the cut is
+    worse there. What may cause it: a source in place that the title's CPU writes is now
+    read when the card runs the copy, and at a cut the CPU may already have written the next
+    frame's bytes there.
+  - Telling such sources apart is not at hand: memory in place has one host copy for the
+    whole 174 MB heap, and `written()` is never set for it (`Shadow::gpu_writes` returns
+    first).
+  - Not proposed to VIctory-NVIDIA for that reason.
+
+### Where the frame waits in town now (runs 313-315, 2026-11-29)
+
+With the passes for several and the copies from place the card works 79 to 82 % of the
+time for the process (run 309: 79.2 %; run 290: 90.3 %): the frame is no longer the card's
+alone. A timeline of the town (run 313, `VICTORY_TIMELINE=200+260,4,...`, 8 frames) gives
+the chain each present came out of, per frame:
+
+| | ms |
+|---|---|
+| the card running submissions | 10.1 |
+| sent, the card not started yet / between submissions | 2.4 |
+| the title's own code on its rendering thread (outside our spans) | 8.4 |
+| our translation of its list calls (`victory-list-*`, inside our list calls) | 3.8 |
+| woken, not running yet | 1.1 |
+| faults, refreshes, submitting | about 1.5 |
+
+No one cause is left that is worth more than a few milliseconds. The eight translating
+threads are each busy about 66 % of the time (run 309). Twelve of them
+(`VICTORY_THIN_THREADS=12`, run 314) made the frame slower, 33.1 ms against 29.7 with eight
+(run 315, the same town walk read from 150 s), so the eight stay.
 
 ## Tools
 
