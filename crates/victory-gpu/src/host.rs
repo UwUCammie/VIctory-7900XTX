@@ -3392,6 +3392,13 @@ fn join_from_draws() -> Option<u64> {
 /// The draws the frame presented last ran on the host ([`frame_drew`]); none
 /// until a frame was presented.
 static FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether a presented frame has reached 3D world draw counts (>= 500 draws).
+static WORLD_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether at least one 3D world frame (>= 500 draws) has been presented.
+pub(crate) fn world_seen() -> bool {
+    WORLD_SEEN.load(Ordering::Relaxed)
+}
 
 /// A frame is presented; `total` is `crate::draw::drawn` now. (The draws of a
 /// frame are counted as its lists are translated, which may run on into the
@@ -3401,6 +3408,9 @@ pub(crate) fn frame_drew(total: u64) {
     let before = BEFORE.swap(total, Ordering::Relaxed);
     let drew = total.saturating_sub(before);
     FRAME_DRAWS.store(drew, Ordering::Relaxed);
+    if drew >= 500 {
+        WORLD_SEEN.store(true, Ordering::Relaxed);
+    }
     crate::frame::frame_drew(drew);
 }
 

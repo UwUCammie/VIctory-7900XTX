@@ -137,6 +137,18 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Whether at least one 3D world frame (>= 500 draws) has been presented.
+pub fn world_seen() -> bool {
+    #[cfg(windows)]
+    {
+        host::world_seen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_home, title_memory_section, title_memory_section_gone, title_memory_view};
 pub use wc::title_memory_protection;
