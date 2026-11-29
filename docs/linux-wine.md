@@ -1694,6 +1694,34 @@ changes": the three of `watch`, `descriptor::host`, `host::stamps`, `timeline::r
 and `indirect`'s wide dispatches). `host::stamps`' one is the card's clock above: a
 submission's times not within the PC's own.
 
+### The trees' residue was null raw twins: the fork's pull request 45 (UwUCammie, runs 335-336, 2026-11-29)
+
+The residue of "Trees that came and went with renderer patch 1" (the left trees of the
+mangrove pan gone for one to ten frames where the subtitle changes, issue 41) was not the
+copies from place. A buffer view the title makes gets a raw twin (`raw_twins`); a raw
+view must begin on 16 bytes, and one whose view begins between two multiples of 16 was
+made null under Wine (`move_raw`, which moves a staged one, never takes vkd3d-proton's
+descriptors: "550 to 830 a frame that do not begin on 16 bytes (as many null)" in every
+run of the day). The tree culling reads its second dispatch's list through such a twin
+when the split leaves it off 16 bytes, reads zeros, and draws none of its trees. The pull
+request (from avatarmanz's `06ddea0e`) makes the twin begin at the view's own dword
+(`VICTORY_TWIN_EXACT`, on by default; `=0`: null, as before); AMD's hardware and RADV
+read a raw buffer from any dword.
+
+Boat mission as runs 307 and 308 (frames 2 apart around the pan), the branch at c08bf4c9
+with pull requests 45 and 47 (47's switches off), one build:
+
+- Run 336, `VICTORY_TWIN_EXACT=0`: frames 8314 and 8316 (the subtitle's change) have the
+  left trees gone and a dead tree, as in runs 307 and 308; 553 null twins a frame.
+- Run 335, with it: 0 null twins (542 a frame made from their own dword); none of the
+  kept frames of the pan (8244 to 8272) has a tree gone. The camera of that run's pan
+  looked at the mangrove more from the side than in runs 308 and 336, so it is the same
+  moment but not the same picture.
+- No submission refused, no device lost, no amdgpu timeout.
+
+Merged (a734cf76). The guess above about sources in place that the title's CPU writes is
+not needed to explain the residue.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
