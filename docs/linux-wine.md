@@ -1377,6 +1377,60 @@ protections 6.9 (7.5): no step back, the card still the wall. Of the three movie
 first (3840x2160, 450 frames: the logos) was skipped; the two 1920x1080 ones (1350 and 1558
 frames) came after the first frame of the world and played, as `intro` asks. No device lost.
 
+### Where the card's time goes in town (runs 295-299, 2026-11-29)
+
+All with run 290's line (`line-290.txt` beside the logs), Gapfels' save and the scripted walk,
+300 s read from 150 s unless said; one run each.
+
+- The picture is made at 1920x1080, not less: with `VICTORY_FSR_4K=native` FSR 4 is the
+  anti-aliasing (`render=[1920, 1080] output=[1920, 1080]` in the log). The card's "100 %" by
+  its own count is `VICTORY_CARD_AWAKE`'s counting program ("What the card says of itself");
+  what the card works for the title is its graphics engine: 90.3 % of run 290's 39.6 ms, some
+  36 ms a frame (VIctory-NVIDIA's run 287: 67.7 % of 63.5 ms, some 43 ms).
+- The pixels do count here, unlike in the prison: output 1280x720, FSR 4 `native` (run 296)
+  34.6 ms a frame, the graphics engine 89.3 % (31 ms); output 1920x1080 with the title's own
+  upscaler from 1280x720 (run 297) 34.9 ms, 84.5 % (29.5 ms). Against 39.6 ms and 36 ms
+  (run 290): FSR 4 at 1920x1080 costs some 5 ms a frame over a picture made at 1280x720. Not
+  changed: the picture would be softer.
+- Each list waited for on its own (`VICTORY_GPU_TIMING=1 VICTORY_D3D12_DRED=1`, run 295; 142 ms a
+  frame that way, the card at 62 W): 88 ms a frame in 305 lists, of which the title's 215 lists
+  76 ms (their timed commands 51), our 68 preludes 8.6 ms and our 22 lists of compares 2.6 ms,
+  where each list costs 82 microseconds at least in this mode (25 ms a frame for 305): ours is
+  some 4 ms of the card's time, not the quarter of run 67. Of the commands timed, the indirect
+  ones take 32 ms in 6,500 a frame.
+- A frame of town recorded (run 298, `VICTORY_CLAMP_SYNC=0` as the recorder needs; 51
+  submissions, 322 lists, 6.8 GB in `rec/town`) and run again without the title
+  (`replay-town.*.txt`): 45.2 ms on the card. By kind (`--timing detailed`): indirect mesh
+  draws 17.0 ms in 4,272, barriers 7.0 in 7,015, dispatches 7.0 in 1,549, **our argument clamps
+  5.9 ms in 2,569** (2,413 of them clamps of one record alone), indirect dispatches 3.6, our
+  compare passes 0.2. Against the frame unchanged, turn by turn: `--skip-hash-passes` -0.2 ms,
+  `--merge-barriers` -0.2 (noise), `--one-submit` -1 ms (in play the submissions are joined
+  already, `VICTORY_JOIN_PARTS_DRAWS`), `--no-barriers` -3.6 ms with a broken picture (19 dB): an upper bound, not a
+  change. `--skip-clamps` does not run on this capture either.
+- The clamps alone are `VICTORY_PORT_CONSTANTS_ORDER` (main's, on by default here since main
+  was merged: arguments in patch 1's in-place memory clamped one by one right before their
+  execution): 1,760 to 2,370 a frame in town (the frame line's "renderer port 1: indirect
+  executions ..."). Run 299 (600 s, `VICTORY_AB=10,VICTORY_PORT_CONSTANTS_ORDER,VICTORY_CLAMP_SYNC`,
+  11 or 12 phases of each of the four):
+
+  | Phases with | Median of the phases' medians | Draws a frame |
+  |---|---|---|
+  | neither | 27.0 ms | 6,255 |
+  | `VICTORY_CLAMP_SYNC` | 26.8 ms | 5,758 |
+  | `VICTORY_PORT_CONSTANTS_ORDER` | 55.1 ms | 6,414 |
+  | both (the default) | **34.4 ms** | 6,431 |
+
+  The order against the phase before it that differs by the order alone, with the narrow waits
+  on: +8.5 ms a frame (11 pairs, mean +7.7), +0.62 ms per 1,000 draws; with them off +28 ms.
+  This is the card's largest cost of ours in town: without the order the frame would be 27 ms
+  (37 a second) where it is 34 (29). The order was made for palms and trees that dropped out
+  for a few frames and lamp-lit rooms that swung between dark and bright (main's runs pop-5 to
+  pop-15, on Windows, the boat mission's cutscene); it is kept on, and a cheaper way to the same
+  order is handed on (`prompt-fable-clamp-order.md` beside the logs). Whether those faults
+  show under Wine without it was not looked at.
+
+No device lost and no amdgpu timeout in the five runs.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
