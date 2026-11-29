@@ -1431,6 +1431,43 @@ All with run 290's line (`line-290.txt` beside the logs), Gapfels' save and the 
 
 No device lost and no amdgpu timeout in the five runs.
 
+### The order's clamps in passes for several (`VICTORY_ORDER_EPOCHS`, runs 300-304, 2026-11-29)
+
+The records the order clamps alone are, nearly all, single mesh records in the title's ring
+of constants, and their draws follow one another by the hundred with nothing between them
+but pipelines, constants and tables (run 298's frame, `--listing`). So such executions (one
+record, no count) now share a clamp pass (`crates/victory-gpu/src/indirect/batch.rs`) while
+nothing recorded since that pass can have written arguments or waited for what did. An
+execution in place opens another pass once any of these came after the open one: a dispatch
+(direct or indirect), a draw whose shaders store to buffers, a copy into a buffer, a barrier,
+a barrier group or a pipeline sync of the title's, a wait for a memory value, a value written
+at the bottom of the pipe, another host list. That is what main's run pop-15 ended a pass at,
+and the title's waits and value writes besides (three passes more a frame). `order_epochs` in
+`crates/victory-gpu/src/draw.rs`; on under Wine, `=0`: each alone as before, switchable in a
+run with `VICTORY_AB`; on Windows only where it is set to 1, since pop-15 was looked at there
+and not this.
+
+- **The same records, by the card's own count.** `VICTORY_ORDER_EPOCHS_CHECK=1`
+  (diagnostics; `check` in `crates/victory-gpu/src/indirect.rs`): right before each execution
+  that reads from such a pass, a pass of one thread bounds the record in the title's memory
+  at that moment and compares it with the one clamped ahead; the frame line counts those
+  that differ, and apart those clamped to nothing. Run 300, the boat mission from a copy of
+  our save, 480 s: 150 to 1,700 records a frame compared, **none differs**, none refused for
+  its list's budget. (The unit test `host_list_checks_records_clamped_ahead` has it find one
+  that differs and one clamped to nothing.) Which write pop-15 missed was not found: here
+  there is none between a pass and its executions.
+- **The frame.** Run 303, town, 360 s read from 150 s, `VICTORY_AB=10,VICTORY_ORDER_EPOCHS`
+  with run 290's line: some 2,180 clamps alone a frame become 129 passes; the median of the
+  phases' medians **29.1 ms with it (10 phases), 33.1 without (11)**; against the phase
+  before, -4.9 ms a frame (10 pairs, median -5.0; against the phase after, -4.5): 34 frames
+  a second where there were 30. No submission refused, no device lost. In the boat mission
+  (run 301, phases of 8 s): 33.6 ms with it, 38.4 without. Run 299's pairs put the whole
+  order at 8.5 ms a frame: more than half of it is back.
+- **The picture.** Town's frames are whole in both kinds of phase (`cap-run303-epochs-town-ab`
+  beside run 290's). In the boat mission the trees came and went, with the clamps alone as
+  with this: `flicker.py`'s score by phase in run 301 is 0.83 % of the picture alone and
+  0.82 % with it. That was another fault: the next section.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
