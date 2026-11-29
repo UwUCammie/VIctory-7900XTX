@@ -2,9 +2,10 @@
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. Off unless asked for: `1` skips the movies that do not loop (logos,
-//! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark).
+//! once. Off unless asked for: `intro` skips non-looping movies before the
+//! first 3D world frame (startup logos and intros, leaving in-world TVs and
+//! billboards alone), `1` skips all movies that do not loop, `all` those that
+//! loop too (menu backgrounds, which then stay dark).
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -35,6 +36,8 @@ use victory_pe::ImportSymbol;
 #[repr(u8)]
 enum Mode {
     Off,
+    /// Non-looping movies opened before the first 3D world frame (boot logos/intros).
+    Intro,
     /// Movies that play once.
     NotLooping,
     All,
@@ -46,12 +49,13 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
     };
     match value.trim() {
         "" | "0" => Mode::Off,
+        v if v.eq_ignore_ascii_case("intro") => Mode::Intro,
         "1" => Mode::NotLooping,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_BINK: expected 1 or all; not skipping"
+                "VICTORY_SKIP_BINK: expected intro, 1, or all; not skipping"
             );
             Mode::Off
         }
@@ -161,6 +165,18 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn should_skip_movie(mode: u8, frames: u32, looping: bool, world_seen: bool) -> bool {
+    if frames == 0 {
+        return false;
+    }
+    match mode {
+        m if m == Mode::Intro as u8 => !looping && !world_seen,
+        m if m == Mode::NotLooping as u8 => !looping,
+        m if m == Mode::All as u8 => true,
+        _ => false,
+    }
+}
+
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
@@ -174,7 +190,8 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = m.frames > 0 && (!looping || MODE.load(Ordering::Relaxed) == Mode::All as u8);
+        let mode = MODE.load(Ordering::Relaxed);
+        let skip = should_skip_movie(mode, m.frames, looping, victory_gpu::world_seen());
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -263,10 +280,20 @@ mod tests {
         assert_eq!(parse_mode(None), Mode::Off);
         assert_eq!(mode(""), Mode::Off);
         assert_eq!(mode("0"), Mode::Off);
+        assert_eq!(mode("intro"), Mode::Intro);
+        assert_eq!(mode(" INTRO "), Mode::Intro);
         assert_eq!(mode("1"), Mode::NotLooping);
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+
+        // Intro mode skips non-looping movies before the world loads, then plays in-world videos.
+        assert!(should_skip_movie(Mode::Intro as u8, 450, false, false));
+        assert!(!should_skip_movie(Mode::Intro as u8, 450, true, false));
+        assert!(!should_skip_movie(Mode::Intro as u8, 900, false, true));
+        assert!(should_skip_movie(Mode::NotLooping as u8, 900, false, true));
+        assert!(should_skip_movie(Mode::All as u8, 120, true, true));
+        assert!(!should_skip_movie(Mode::Intro as u8, 0, false, false));
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
