@@ -2481,9 +2481,69 @@ enum Step {
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
+struct DeferredSummary {
+    ready: bool,
+    has_copy_or_run: bool,
+    /// Per-shadow coalesced `(shadow, min_from, max_to)` across all `Step::Refresh` in `copies`.
+    refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Deduplicated `(shadow, from, to)` across all `Step::GpuWrite` in `copies`.
+    gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+}
+
+impl Deferred {
+    fn summarize(&mut self) {
+        self.summary.has_copy_or_run = false;
+        self.summary.refresh_spans.clear();
+        self.summary.gpu_writes.clear();
+        let mut refresh_idx: ByCopy<usize> = ByCopy::default();
+        let mut seen_writes: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
+            Default::default();
+        for step in &self.copies {
+            match step {
+                Step::Copy(..) | Step::Run(_) => self.summary.has_copy_or_run = true,
+                Step::Refresh(shadow, address, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = *address + *len;
+                    match refresh_idx.get(&key) {
+                        Some(&i) => {
+                            let s = &mut self.summary.refresh_spans[i];
+                            (s.1, s.2) = (s.1.min(*address), s.2.max(end));
+                        }
+                        None => {
+                            refresh_idx.insert(key, self.summary.refresh_spans.len());
+                            self.summary.refresh_spans.push((shadow.clone(), *address, end));
+                        }
+                    }
+                }
+                Step::GpuWrite(shadow, address, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let end = *address + *len;
+                    if seen_writes.insert((key, *address, end)) {
+                        self.summary.gpu_writes.push((shadow.clone(), *address, end));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.summary.ready = true;
+    }
+
+    fn ensure_summary(&mut self) -> &DeferredSummary {
+        if !self.summary.ready {
+            self.summarize();
+        }
+        &self.summary
+    }
+}
+
+#[derive(Default)]
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Pre-summarized metadata populated on `HostList::close` (on worker threads)
+    /// so `victory-submit` avoids rescanning `copies` across `joinable`,
+    /// `declared_writes`, `ask_once`, and `stale_under_flights`.
+    summary: DeferredSummary,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3324,18 +3384,18 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     let scanning = std::time::Instant::now();
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
+        let mut deferred = list.deferred();
+        let summary = deferred.ensure_summary();
+        for (shadow, from, to) in &summary.refresh_spans {
+            let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                shadow.writes_pending().then(|| {
+                    spans.push((shadow.clone(), *from, *to));
+                    spans.len() - 1
+                })
+            });
+            if let Some(i) = *place {
+                let s = &mut spans[i];
+                (s.1, s.2) = (s.1.min(*from), s.2.max(*to));
             }
         }
     }
@@ -3437,13 +3497,16 @@ pub(crate) fn frame_drew(total: u64) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().ensure_summary().has_copy_or_run) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
-        let deferred = list.deferred();
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    for list in ahead {
+        let mut deferred = list.deferred();
+        {
+            let summary = deferred.ensure_summary();
+            written.extend(summary.gpu_writes.iter().map(|&(_, from, to)| (from, to)));
+        }
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
@@ -4216,18 +4279,18 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                if !seen.insert((key, *address, *len)) {
-                    continue;
-                }
-                let i = *places.entry(key).or_insert_with(|| {
-                    back.push((shadow.clone(), Vec::new()));
-                    back.len() - 1
-                });
-                back[i].1.push((*address, *address + *len));
+        let mut deferred = list.deferred();
+        let summary = deferred.ensure_summary();
+        for (shadow, from, to) in &summary.gpu_writes {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if !seen.insert((key, *from, *to)) {
+                continue;
             }
+            let i = *places.entry(key).or_insert_with(|| {
+                back.push((shadow.clone(), Vec::new()));
+                back.len() - 1
+            });
+            back[i].1.push((*from, *to));
         }
     }
     back
@@ -6030,14 +6093,14 @@ impl Host {
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
+                let mut deferred = list.deferred();
+                let summary = deferred.ensure_summary();
+                for (shadow, from, to) in &summary.refresh_spans {
+                    if shadow.asked_ahead() {
                         let span = spans
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                            .or_insert((*from, *to));
+                        *span = (span.0.min(*from), span.1.max(*to));
                     }
                 }
             }
@@ -6769,6 +6832,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.deferred().summarize();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8084,9 +8148,18 @@ impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.write_u64(chunk);
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in bytes.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.write_u64(tail ^ ((bytes.len() as u64) << 56));
         }
     }
     fn write_usize(&mut self, n: usize) {

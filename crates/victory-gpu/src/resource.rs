@@ -405,8 +405,22 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Acquire;
     if this.is_null() {
         return None;
+    }
+    let r = resource(this);
+    if !r.host.pinned_host.load(Acquire).is_null() {
+        let twin = r.host.pinned_twin.load(Acquire);
+        if twin.is_null() {
+            return None;
+        }
+        // SAFETY: `pinned_twin` points to the `Arc<Twin>` owned by `r.host.made`
+        // for `!fills` textures, which is immutable until `Resource::drop`.
+        unsafe {
+            std::sync::Arc::increment_strong_count(twin);
+            return Some(std::sync::Arc::from_raw(twin));
+        }
     }
     hosted(this, true).and_then(|made| made.1)
 }
@@ -416,8 +430,15 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::Acquire;
     if this.is_null() {
         return None;
+    }
+    let r = resource(this);
+    if !r.host.pinned_host.load(Acquire).is_null() {
+        let twin = r.host.pinned_twin.load(Acquire);
+        // SAFETY: as in `twin`: immutable for `!fills` textures until `Resource::drop`.
+        return (!twin.is_null()).then(|| unsafe { &(&*twin).colour.texture });
     }
     let (_, twin) = hosted(this, true)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
@@ -431,8 +452,18 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::Acquire;
     if this.is_null() {
         return None;
+    }
+    let r = resource(this);
+    if !r.host.pinned_host.load(Acquire).is_null() {
+        let twin = r.host.pinned_twin.load(Acquire);
+        if twin.is_null() {
+            return None;
+        }
+        // SAFETY: as in `twin_resource`.
+        return unsafe { (&*twin).plane.as_ref().map(|p| &p.texture) };
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
@@ -1261,6 +1292,13 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Lock-free mirror of `made.is_some()` for [`host_waits`].
+    has_made: std::sync::atomic::AtomicBool,
+    /// Lock-free raw pointers to the immutable `Arc<HostTexture>` and optional
+    /// `Arc<Twin>` for `!fills(&r.desc)` textures (render targets, depth, UAV),
+    /// which are never evicted or replaced until `Resource::drop`.
+    pinned_host: std::sync::atomic::AtomicPtr<HostTexture>,
+    pinned_twin: std::sync::atomic::AtomicPtr<Twin>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1492,6 +1530,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1684,7 +1723,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !r.host.has_made.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1806,7 +1845,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
-        *made = Some((std::sync::Arc::new(host), twin));
+        let filled = host.filled;
+        let host = std::sync::Arc::new(host);
+        if !filled {
+            r.host.pinned_twin.store(
+                twin.as_ref().map_or(std::ptr::null_mut(), |t| std::sync::Arc::as_ptr(t).cast_mut()),
+                Relaxed,
+            );
+            r.host.pinned_host.store(std::sync::Arc::as_ptr(&host).cast_mut(), std::sync::atomic::Ordering::Release);
+        }
+        *made = Some((host, twin));
+        r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -1818,6 +1867,39 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     made.clone()
 }
 
+/// Fast path for callers that only need `Arc<HostTexture>` (skipping `Twin`
+/// cloning and, for `!fills` textures, skipping the `r.host.made` mutex).
+#[cfg(windows)]
+fn hosted_copy(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let ptr = r.host.pinned_host.load(Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `!fills` textures never replace or evict `r.host.made` until `Resource::drop`.
+        unsafe {
+            std::sync::Arc::increment_strong_count(ptr);
+            return Some(std::sync::Arc::from_raw(ptr));
+        }
+    }
+    if !make && !r.host.has_made.load(Acquire) {
+        return None;
+    }
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, _)) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return Some(host.clone());
+        }
+    }
+    hosted(this, make).map(|(host, _)| host)
+}
+
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1827,7 +1909,13 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
+    let r = resource(this);
+    let ptr = r.host.pinned_host.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: as in `host_resource`.
+        return Some(unsafe { &(*ptr).texture });
+    }
+    let host = hosted_copy(this, false)?;
     // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
@@ -2285,6 +2373,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                 made.take()
             } else {
                 None
@@ -2535,11 +2624,18 @@ pub(crate) fn placed_textures() -> u64 {
 /// resource and the state it leaves, if that is a change.
 #[cfg(windows)]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     use windows::core::Interface;
-    let (host, _) = hosted(this, true)?;
-    let before = host
-        .state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
+    let r = resource(this);
+    let ptr = r.host.pinned_host.load(Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `!fills` textures never replace or evict `r.host.made` until `Resource::drop`.
+        let host = unsafe { &*ptr };
+        let before = host.state.swap(wanted, Relaxed);
+        return (before != wanted).then(|| (host.texture.as_raw(), before));
+    }
+    let host = hosted_copy(this, true)?;
+    let before = host.state.swap(wanted, Relaxed);
     (before != wanted).then(|| (host.texture.as_raw(), before))
 }
 
@@ -2553,7 +2649,13 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
+    let r = resource(this);
+    let ptr = r.host.pinned_host.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `!fills` textures never replace or evict `r.host.made` until `Resource::drop`.
+        return Some(unsafe { &(*ptr).texture });
+    }
+    let host = hosted_copy(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no
@@ -2576,7 +2678,7 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted_copy(this, true)
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -2585,7 +2687,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, false).map(|made| made.0)
+    hosted_copy(this, false)
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2866,6 +2968,9 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            has_made: std::sync::atomic::AtomicBool::new(false),
+            pinned_host: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            pinned_twin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

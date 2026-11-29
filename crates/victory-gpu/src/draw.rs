@@ -1625,6 +1625,16 @@ impl State {
             if v.address == 0 || v.size == 0 {
                 continue;
             }
+            if let Some((gpu, left)) =
+                crate::shadow::with_in_place(v.address, u64::from(v.size), |_, _, _, gpu, left| (gpu, left))
+            {
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: gpu,
+                    SizeInBytes: v.size.min(u32::try_from(left).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
+                continue;
+            }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
@@ -1643,13 +1653,20 @@ impl State {
         }
         if indexed {
             let v = self.index;
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+            let (gpu, left) = if let Some(hit) =
+                crate::shadow::with_in_place(v.address, u64::from(v.size), |_, _, _, gpu, left| (gpu, left))
+            {
+                hit
+            } else {
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    return false;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                (shadow.gpu(v.address), shadow.left(v.address))
             };
-            shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                BufferLocation: gpu,
+                SizeInBytes: v.size.min(u32::try_from(left).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
@@ -3948,15 +3965,25 @@ impl State {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
-                                        crate::port_cbv::in_place(size);
-                                        continue;
-                                    }
-                                    crate::port_cbv::copied(false);
+                            if let Some(ok) = crate::shadow::with_in_place(address, u64::from(size), |buf, base, width, gpu, _| {
+                                host.constant_raw_at_known(index, buf, base, width, gpu, size)
+                            }) {
+                                if ok {
+                                    crate::port_cbv::in_place(size);
+                                    continue;
                                 }
-                                None => crate::port_cbv::copied(true),
+                                crate::port_cbv::copied(false);
+                            } else {
+                                match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+                                    Some(shadow) => {
+                                        if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                            crate::port_cbv::in_place(size);
+                                            continue;
+                                        }
+                                        crate::port_cbv::copied(false);
+                                    }
+                                    None => crate::port_cbv::copied(true),
+                                }
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {

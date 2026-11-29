@@ -5293,6 +5293,18 @@ const FOUND_RANGES_MOST: usize = 8;
 /// answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
 
+/// Cached metadata for an in-place [`BUFFERS`] shadow so hot list-worker
+/// lookups (Port-5 CBVs, VBs, IBs) avoid `Weak::upgrade`, `Arc::drop`,
+/// `MFENCE`, and per-draw `GetGPUVirtualAddress`/`GetDesc` COM calls.
+struct InPlaceMeta {
+    buffer: ID3D12Resource,
+    buf_base: u64,
+    buf_width: u64,
+    gpu: u64,
+    shadow_start: u64,
+    shadow_len: u64,
+}
+
 /// Safe sub-range `(start, limit, end, changed, shadow)` of a [`BUFFERS`]
 /// entry: for any `[a, e)` with `start <= a < limit` and `e <= end`, no other
 /// key in `BUFFERS` can match ahead of this entry while `BUFFERS_CHANGED == changed`.
@@ -5301,6 +5313,7 @@ struct FoundRange {
     limit: u64,
     end: u64,
     changed: u64,
+    in_place: Option<InPlaceMeta>,
     shadow: std::sync::Weak<Shadow>,
 }
 
@@ -5372,13 +5385,61 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+/// Fast path for callers that only need an in-place buffer's
+/// `(buffer, buf_base, buf_width, gpu, bytes_left)` without upgrading `Weak<Shadow>`.
+/// Returns `None` on cache miss or for non-in-place buffers.
+pub(crate) fn with_in_place<R>(
+    address: u64,
+    len: u64,
+    f: impl FnOnce(&ID3D12Resource, u64, u64, u64, u64) -> R,
+) -> Option<R> {
+    if !quick_find() || !find_range() {
+        return None;
+    }
+    let end = address.checked_add(len.max(1))?;
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
+    FOUND_RANGES.with(|cell| {
+        let mut ranges = cell.borrow_mut();
+        if ranges.first().is_some_and(|r| r.changed != changed) {
+            ranges.retain(|r| r.changed == changed);
+        }
+        let pos = ranges
+            .iter()
+            .position(|r| r.changed == changed && address >= r.start && address < r.limit && end <= r.end)?;
+        let ip = ranges[pos].in_place.as_ref()?;
+        let gpu = ip.gpu + (address - ip.shadow_start);
+        let left = (ip.shadow_start + ip.shadow_len).saturating_sub(address);
+        let out = f(&ip.buffer, ip.buf_base, ip.buf_width, gpu, left);
+        if pos > 0 {
+            ranges[..=pos].rotate_right(1);
+        }
+        Some(out)
+    })
+}
+
 /// Remembers a safe sub-range `[start, limit)` (with entry ending at `end`)
 /// while `changed` was the count.
 fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    let in_place = shadow.in_place().then(|| {
+        // SAFETY: live D3D12 buffer owned by `shadow`.
+        let (buf_base, buf_width) = unsafe { (shadow.buffer.GetGPUVirtualAddress(), shadow.buffer.GetDesc().Width) };
+        InPlaceMeta {
+            buffer: shadow.buffer.clone(),
+            buf_base,
+            buf_width,
+            gpu: shadow.gpu,
+            shadow_start: shadow.start,
+            shadow_len: shadow.len,
+        }
+    });
     FOUND_RANGES.with(|f| {
         let mut f = f.borrow_mut();
+        if f.first().is_some_and(|r| r.changed != changed) {
+            f.retain(|r| r.changed == changed);
+        }
         if let Some(pos) = f.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
             f[pos].changed = changed;
+            f[pos].in_place = in_place;
             f[pos].shadow = Arc::downgrade(shadow);
             if pos > 0 {
                 f[..=pos].rotate_right(1);
@@ -5388,7 +5449,7 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<S
         if f.len() == FOUND_RANGES_MOST {
             f.pop();
         }
-        f.insert(0, FoundRange { start, limit, end, changed, shadow: Arc::downgrade(shadow) });
+        f.insert(0, FoundRange { start, limit, end, changed, in_place, shadow: Arc::downgrade(shadow) });
     });
 }
 

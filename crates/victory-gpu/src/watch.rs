@@ -58,6 +58,7 @@ impl Shard {
     const fn new() -> Shard {
         Shard {
             written: BTreeMap::new(),
+            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             max_written: 0,
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         }
@@ -71,9 +72,12 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
+        let before = self.written_fast.get(&page).copied().unwrap_or(0);
         let latest = before.max(now);
-        self.written.insert(page, latest);
+        if latest != before || before == 0 {
+            self.written.insert(page, latest);
+            self.written_fast.insert(page, latest);
+        }
         self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
             if now >= before {
@@ -139,6 +143,9 @@ struct Notes([RwLock<Shard>; SHARDS]);
 struct Shard {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// O(1) mirror of `written` for small-range `all_below` checks without
+    /// walking BTree nodes.
+    written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The latest asking in `written` (never lowered): a part whose latest
     /// is at or below what a caller holds has nothing newer, without a look
     /// at its pages ([`Notes::all_below`]). (maren-halv/VIctory-Fast `79a92c7`.)
@@ -210,7 +217,21 @@ impl Notes {
         match pieces(first, last) {
             Some(pieces) => pieces.into_iter().all(|(from, to)| {
                 let s = self.read(shard_of(from));
-                s.max_written <= floor || s.written.range(from..to).all(|(&p, &w)| w <= floor || each(p, w))
+                if s.max_written <= floor {
+                    return true;
+                }
+                if to - from <= 16 {
+                    for p in from..to {
+                        if let Some(&w) = s.written_fast.get(&p)
+                            && w > floor
+                            && !each(p, w)
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                s.written.range(from..to).all(|(&p, &w)| w <= floor || each(p, w))
             }),
             None => (0..SHARDS).all(|shard| {
                 let s = self.read(shard);
@@ -3615,20 +3636,63 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
 }
 
+/// Opens guarded (and aliased) blocks in `[first, last)` while holding `GUARDS`
+/// shared (`port_guard()`), claiming each block and its aliases in ascending
+/// order via [`Claims::wait_for`]. Returns how many blocks in `[first, last)`
+/// were opened.
+fn open_range_shared(g: &Guards, first: usize, last: usize) -> usize {
+    let mut opened = 0;
+    for block in first..last {
+        if !PROTECTED.any(block, block + 1) && !g.protected.contains(block) && !g.aliased.contains(block) {
+            continue;
+        }
+        let mut views: Vec<usize> = vec![block];
+        loop {
+            let _claims = Claims::wait_for(&views);
+            if !g.protected.contains(block) && !g.aliased.contains(block) {
+                break;
+            }
+            let given = if g.aliased.contains(block) {
+                let mut now: Vec<usize> =
+                    crate::inplace::pages_of(block * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                now.push(block);
+                now.sort_unstable();
+                now.dedup();
+                if now.iter().any(|b| views.binary_search(b).is_err()) {
+                    views = now;
+                    continue;
+                }
+                Some(now)
+            } else {
+                None
+            };
+            opened += open_given(g, block * BLOCK, (block + 1) * BLOCK, given.as_deref());
+            break;
+        }
+    }
+    opened
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if !light() || PROTECTED.any(first, last) {
+        let opened = if guards_skip() && port_guard() && last.saturating_sub(first) <= 64 {
+            let g = guards_timed_shared();
+            open_range_shared(&g, first, last)
+        } else {
+            let g = guards_timed();
+            open(&g, at, end)
+        };
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
-            crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+            crate::faultbook::note(crate::faultbook::What::Ours, first, last, opened as u64);
         }
         let _ = opened;
     }
@@ -3660,7 +3724,16 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     } else {
         let g = guards_timed_shared();
         crate::census::disarm(at, len);
-        if !light()
+        if port_guard() && last.saturating_sub(first) <= 64 {
+            open_range_shared(&g, first, last);
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                PUBLISHED.clear(block);
+                g.absent.remove(block);
+                g.held.remove(block);
+            }
+            false
+        } else if !light()
             || PROTECTED.any(first, last)
             || g.protected.range(first..last).next().is_some()
             || g.aliased.range(first..last).next().is_some()
@@ -3788,14 +3861,28 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     // and cleared after it is opened): nothing to open, and the exclusive
     // hold of the guards is not taken for it (DirectStorage's writes, mostly;
     // after crossducking/RAZDA4A-XEN 77d7fd4).
-    if !guards_skip() || PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if !guards_skip() || PROTECTED.any(first, last) {
+        if guards_skip() && port_guard() && last.saturating_sub(first) <= 64 {
+            let g = guards_timed_shared();
+            if mode & 1 != 0 {
+                let opened = open_range_shared(&g, first, last) as u64;
+                if pages {
+                    WRITTEN[2].fetch_add(opened, Relaxed);
+                }
+            } else if pages {
+                let guarded = g.protected.range(first..last).count() as u64;
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+        } else {
+            let g = guards();
+            let guarded = g.protected.range(first..last).count() as u64;
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            if mode & 1 != 0 && guarded != 0 {
+                open(&g, at, end);
+            }
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -4081,11 +4168,25 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         }
         let need_write = {
             let g = guards_shared();
-            if needs_write_in(&g, range.start, range.end) {
-                true
-            } else {
+            if !needs_write_in(&g, range.start, range.end) {
                 clear_shared_metadata(&g, range.clone());
                 false
+            } else if port_guard()
+                && range.end.saturating_sub(range.start) <= 64
+                && g.foreign.range(range.clone()).next().is_none()
+            {
+                clear_shared_metadata(&g, range.clone());
+                for block in range.clone() {
+                    if !PROTECTED.any(block, block + 1) && !g.protected.contains(block) && !g.aliased.contains(block) {
+                        continue;
+                    }
+                    let _claim = Claims::wait_for(&[block]);
+                    g.aliased.remove(block);
+                    open_given(&g, block * BLOCK, (block + 1) * BLOCK, Some(&[block]));
+                }
+                false
+            } else {
+                true
             }
         };
         if !need_write {
@@ -4122,11 +4223,28 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         }
         let need_write = {
             let g = guards_shared();
-            if needs_write_in(&g, first, last) {
-                true
-            } else {
+            if !needs_write_in(&g, first, last) {
                 clear_shared_metadata(&g, first..last);
                 false
+            } else if port_guard()
+                && last.saturating_sub(first) <= 64
+                && g.foreign.range(first..last).next().is_none()
+            {
+                clear_shared_metadata(&g, first..last);
+                for block in first..last {
+                    if !PROTECTED.any(block, block + 1) && !g.protected.contains(block) && !g.aliased.contains(block) {
+                        continue;
+                    }
+                    let _claim = Claims::wait_for(&[block]);
+                    g.aliased.remove(block);
+                    g.protected.remove(block);
+                    g.clean.remove(block);
+                    PUBLISHED.clear(block);
+                    PROTECTED.clear(block);
+                }
+                false
+            } else {
+                true
             }
         };
         if !need_write {

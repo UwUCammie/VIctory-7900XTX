@@ -2987,14 +2987,16 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                views.made.clear();
+                views.index.clear();
+                views.entries.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let made = if let Some(made) = views.made.get(&words) {
-                made
+            let key = list_view_key(words);
+            let made = if let Some(&entry_idx) = views.index.get(&key) {
+                &views.entries[entry_idx as usize]
             } else {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let at = 2 * views.entries.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
@@ -3009,8 +3011,10 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
-                &views.made[&words]
+                let entry_idx = views.entries.len() as u32;
+                views.entries.push(ListView { view, at, twin, kept, listed });
+                views.index.insert(key, entry_idx);
+                &views.entries[entry_idx as usize]
             };
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
@@ -3308,10 +3312,24 @@ impl HostHeap {
     /// null one. Whether the twin was made (`false`: the caller copies the
     /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
-        let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        self.constant_raw_at_known(index, buffer, base, width, gpu, size)
+    }
+
+    /// [`constant_raw_at`] with pre-queried `base` GPU address and `width`
+    /// bytes, avoiding per-CBV `GetGPUVirtualAddress`/`GetDesc` calls.
+    pub(crate) fn constant_raw_at_known(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base: u64,
+        width: u64,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
+        let Some(host) = host() else { return false };
+        let Some(twin) = self.twin(index) else { return false };
         let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
             return false;
         };
@@ -3345,7 +3363,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -6661,12 +6679,19 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+#[inline]
+fn list_view_key(words: [u32; 3]) -> (u64, u32) {
+    ((u64::from(words[1]) << 32) | u64::from(words[2]), words[0])
+}
+
 struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Compact key -> entry index map so hash table probes stay in L1 cache.
+    index: std::collections::HashMap<(u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    entries: Vec<ListView>,
 }
 
 impl ListViews {
@@ -6686,7 +6711,14 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                heap,
+                step,
+                start,
+                index: Default::default(),
+                entries: Vec::new(),
+            })
         }
     }
 
@@ -6705,7 +6737,10 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views
+            .index
+            .get(&list_view_key(words))
+            .map(|&i| views.entries[i as usize].view.clone())
     })
 }
 
@@ -6713,9 +6748,9 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(&i) = views.index.get(&list_view_key(words))
         {
-            made.listed = listed;
+            views.entries[i as usize].listed = listed;
         }
     });
 }
