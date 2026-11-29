@@ -1722,6 +1722,28 @@ with pull requests 45 and 47 (47's switches off), one build:
 Merged (a734cf76). The guess above about sources in place that the title's CPU writes is
 not needed to explain the residue.
 
+### The fork's pull request 47 in town: no gain shown (UwUCammie, runs 337-339, 2026-11-29)
+
+Three switches of the translator, all off by default and in the cache's key only when on:
+`VICTORY_EARLY_DEPTH` (pixel programs whose console state asks for the depth test first
+get `ForceEarlyDepthStencil`), `VICTORY_FAST_LEGACY_MUL` (the legacy multiplies as plain
+IEEE ones: `0 × inf` is then NaN, not 0) and `VICTORY_FIRST_LANE_OPT` (broadcasts of
+values already the same in every lane left out). Its author measured +9.7 % (+18.2 %
+outdoors) on an RX 7900 XT, with the card at 93 %. The build of the section above, town
+as in "Cheaper list calls", 300 s read from 150 s:
+
+- Run 337, the three on, into a cache of their own (`victory-cache-pr47`): the warm-up.
+- Run 338, the three on, warm: 24.6 ms a frame (median of the 5 s lines), 4,403 draws.
+- Run 339, all off: 27.4 ms, 6,825 draws.
+
+The walk did not keep to the same path: run 338 went into the tattoo shop (frame 8192),
+run 339 stayed on the car park, hence the draws. Fitted on the draws (1.83 ms per
+thousand, the three runs together): run 338 +0.55 ± 0.92 ms a frame against run 339 at
+the same draws. Nothing is gained here while the processors set the pace. The kept
+frames show nothing wrong (no black blocks, nothing missing), but they are not the same
+pictures. Real refusals were not counted (`victory shaders` over all 25,790 was not run).
+Not merged; the pull request left open with these numbers.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
