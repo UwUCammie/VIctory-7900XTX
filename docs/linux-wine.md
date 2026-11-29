@@ -1620,10 +1620,35 @@ hands on to Linux; the complexes are the last-level caches Windows' own call rep
 | 323 | `VICTORY_LISTS_COMPLEX` | 26.8 against 28.6 ms (36.6 against 33.6 a second) | -2.97 ± 0.35 ms | -2.85 ± 0.50 (15) |
 
 (Medians of the phases' medians, 8 or 9 phases a side; frames a second from the phases'
-mean frame.) Whole runs with it: 28.8 and 28.6 ms a frame (runs 324 and 325; runs 315,
-320 and 321 without: 29.7, 31.3, 30.6), the card's graphics engine busier for it. The
-picture is whole (`cap-run323-lists-complex-six`, `cap-run325-ccd-others` beside run
-315's). No submission refused, no device lost and no amdgpu timeout in runs 320 to 325.
+mean frame.) Whole runs of 300 s one after the other, the same build, nothing else
+switched: 27.0 ms a frame with it (37.0 a second; run 327), 30.2 without (33.1; run 328,
+`VICTORY_LISTS_COMPLEX=0`), the card's graphics engine at work 90.2 % of the time against
+78.3. Run 327 had fewer draws than most (5,900 a frame against 6,600): **at 6,800 draws,
+by each run's own fit, 28.5 and 28.6 ms with it (runs 327, 326), 30.5 to 32.2 without**
+(runs 315, 328, 320). The picture is whole (`cap-run323-lists-complex-six`,
+`cap-run325-ccd-others` beside run 315's). No submission refused, no device lost and no
+amdgpu timeout in runs 320 to 330.
+
+Why it gains: a list call translated takes 3.2 microseconds with it and 3.8 without
+(runs 326, 327, 329: 3.18 to 3.23; runs 315, 328: 3.81, 3.77; the log's "list calls
+translated"), 146 to 168 ms of the eight threads a frame where it was 185 to 188. And
+that work is what the frame waits for: in run 326's timelines all eight are at work at
+once for 61 % of the time and none for 16 %, 5.7 on average, and the submitting thread
+never waits for a submission to prepare. The frame is as long as the processors' work
+for it: the title's, ours of the submissions, and the translating of 45,000 to 52,000
+calls, the largest of the three.
+
+**The card's side, measured with it** (the card works 85 to 90 % of the time now):
+
+- FSR 4 `quality` for `native` (run 329): 28.2 ms a frame, the card at work 78 % of the
+  time, 143 W. At the same draws -1.6 ± 0.6 ms against runs 326 and 327 (without the
+  placement, run 316 against 315 and 328: -0.6 ± 0.6). Two frames a second for a softer
+  picture: `native` stays.
+- The order of the clamps (`VICTORY_PORT_CONSTANTS_ORDER`, with `VICTORY_ORDER_EPOCHS`
+  on), run 330, 11 phases a side: +0.29 ± 0.36 ms a frame with the order (19 pairs:
+  +0.39 ± 0.38). What run 299 put at 8.5 ms and run 303 left at about 2 is not there to
+  take any more: VIctory-NVIDIA's pull requests 1775, 2433 and 1776 (clamp passes kept
+  across waits, waits left out) have nothing to gain here, and were not ported.
 
 On under Wine where the complexes' caches are alike (Ryzen 9 7900X, 7950X, 9900X, 9950X);
 `VICTORY_LISTS_COMPLEX=0`: anywhere, as before (switchable in a run with `VICTORY_AB`). On
@@ -1631,8 +1656,7 @@ Windows, and where one complex has the stacked cache (the X3D ones with two comp
 only where it is set to 1: neither was measured. One complex, or none reported: nothing
 changes.
 
-Not looked at: why (the threads' own caches, or the title's threads left without them on
-their cores); ten threads; a 16-core processor.
+Not looked at: ten threads; a 16-core processor.
 
 ## Tools
 
