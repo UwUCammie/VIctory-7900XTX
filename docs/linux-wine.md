@@ -1319,6 +1319,35 @@ cause not known, not followed further as there is no gain to keep.
 
 No device lost and no amdgpu timeout in the three runs.
 
+### UwUCammie's pull requests 34-38, and this branch against VIctory-NVIDIA (runs 286-287, 2026-11-29)
+
+Merged: the fork's pull requests 34 to 38 (UwUCammie: lock-free shapes of placed views and a
+bitset for dynamic slots, `VICTORY_SHAPE_FAST` and `VICTORY_DYNAMIC_VIEW_FAST`; one residency
+wait shared by threads that ask at once; `has_pending` without the lock; a range cache in
+`shadow::lookup`, `VICTORY_FIND_RANGE`; the list's newer interface asked once). Ported from
+trustno1-coder/VIctory-NVIDIA 2049 (Rixnei): a range taken whole looks at its written pages
+only (`VICTORY_STALE_SPARSE`, 72a2debd) and a depth texture's UAV barrier also waits on its
+depth plane's twin (5055c401). Not taken: 2039 (fast cores under Wine: a 9900X has no slower
+cores, no thread here is asked onto them), 2022 and f7601b3c (texture room: never short of it
+here, and the targets' reserve is another code), 06b47851 (one-entry caches in `Batch::add`,
+their resets to follow by hand for a hash lookup). `VICTORY_SKIP_PIPELINES` can be switched in
+a run (`VICTORY_AB`).
+
+Run 286, this branch so, with `play-1080p.sh`'s settings, in town (300 s, read from 150 s):
+41.7 ms a frame (24.0 a second), the card busy 92 %, the submitting thread 30.3 ms. As runs
+281 to 285 (40.6 to 42.2): the card is the wall, and what these take from the processors'
+time does not show in the frame.
+
+Run 287, VIctory-NVIDIA's `main` (829188e9, with its pull request 2048 so the diagnostics
+build compiles) with the settings its `victory play` starts the title with, 60 a second at
+most, its own shader cache (25,789 translated, 196 refused): 63.5 ms a frame (15.7 a second),
+the card busy 68 %, the submitting thread 51.2 ms, of it 49.2 waiting for the guards and
+29.6 changing protections (25.9 and 7.5 here). Its frame is held by the processors under
+Wine, as this branch's was before its Linux work. Its picture is drawn at 1920x1080 (this
+branch: 960x540 and FSR 4); colour noise on the parked car's sill, which this branch does not
+show. The title loads slower, so the two runs' stretches are not the same moments of the walk
+(the parking lot in both). No device lost and no amdgpu timeout in either.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
