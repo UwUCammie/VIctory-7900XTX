@@ -124,6 +124,12 @@ impl Made {
     }
 }
 
+enum TexInboxOp {
+    TakeOut(u32),
+    Written(u32, u64, u64, bool),
+    Remove(u32),
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -197,6 +203,10 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Title slots whose `strides` / `VIEW_ADDRESSES` entry currently holds a
+    /// non-zero value; lets CBV and texture writes skip redundant PCIe WC
+    /// volatile writes when the slot is already zero.
+    strides_nonzero: Slots,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -211,6 +221,11 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Non-blocking overflow queue for recording threads when `textures` is
+    /// contended (e.g. while `victory-heap-worker` scans due slots). Drained
+    /// by the next `textures` lock owner.
+    tex_inbox: Mutex<Vec<TexInboxOp>>,
+    tex_inbox_pending: std::sync::atomic::AtomicBool,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -1761,9 +1776,12 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            strides_nonzero: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            tex_inbox: Mutex::new(Vec::new()),
+            tex_inbox_pending: std::sync::atomic::AtomicBool::new(false),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2066,13 +2084,55 @@ impl HostHeap {
         self.strides.as_ref().map(|s| &s.0)
     }
 
+    fn push_tex_inbox(&self, op: TexInboxOp) {
+        let mut inbox = self.tex_inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.push(op);
+        self.tex_inbox_pending.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn drain_tex_inbox(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if !self.tex_inbox_pending.load(Acquire) {
+            return;
+        }
+        let ops = {
+            let mut inbox = self.tex_inbox.lock().unwrap_or_else(|e| e.into_inner());
+            self.tex_inbox_pending.store(false, Release);
+            if inbox.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *inbox)
+        };
+        for op in ops {
+            match op {
+                TexInboxOp::TakeOut(index) => {
+                    if textures.take_out(index) {
+                        TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    }
+                }
+                TexInboxOp::Written(index, frame, due, seen) => {
+                    textures.written(index, frame, due, seen);
+                }
+                TexInboxOp::Remove(index) => {
+                    textures.remove(index);
+                }
+            }
+        }
+    }
+
+    fn lock_textures(&self) -> std::sync::MutexGuard<'_, TextureQueue> {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_tex_inbox(&mut textures);
+        textures
+    }
+
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
-            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let textures = self.lock_textures();
             (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
         };
         (TextureQueue::in_order(due, max), census)
@@ -2081,7 +2141,7 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
+        let writes = self.lock_textures().writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
     }
@@ -2091,7 +2151,7 @@ impl HostHeap {
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let textures = self.lock_textures();
         textures
             .slots
             .iter()
@@ -2105,13 +2165,13 @@ impl HostHeap {
     /// that many bytes of its memory there, not all), or not until the
     /// slot is written again.
     pub(crate) fn texture_slot_since(&self, index: u32) -> Option<(u64, bool, u64)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).since(index)
+        self.lock_textures().since(index)
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
     /// was brought up to date: see [`HostHeap::texture_slot_done`].
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         match again {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
             None => textures.done(index, write),
@@ -2130,37 +2190,37 @@ impl HostHeap {
         looks: u8,
         uploaded: u64,
     ) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         textures.recheck(index, write, due, at, print, looks, uploaded);
     }
 
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+        self.lock_textures().checked(index)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         textures.later(index, write, frame, most);
     }
 
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+        self.lock_textures().hold(index, write, due);
     }
 
     /// See [`TextureQueue::room`].
     pub(crate) fn texture_slots_room(&self, frame: u64) -> usize {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
+        self.lock_textures().room(frame)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
     /// last uploaded in part (0: not uploaded, or whole).
     pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).mapped(index)
+        self.lock_textures().mapped(index)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -2188,7 +2248,7 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
@@ -2213,7 +2273,7 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
@@ -2253,7 +2313,7 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let held = slots.len();
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         // Uploaded before: out of the queue, or in it after an upload (in
         // part, or whole and being looked at again).
         slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
@@ -2343,7 +2403,7 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = self.lock_textures();
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
@@ -2719,9 +2779,23 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() && self.queued.may(index) {
-                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take_out(index) {
-                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                match self.textures.try_lock() {
+                    Ok(mut textures) => {
+                        self.drain_tex_inbox(&mut textures);
+                        if textures.take_out(index) {
+                            TABLED_WRITES[1].fetch_add(1, Relaxed);
+                        }
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        self.push_tex_inbox(TexInboxOp::TakeOut(index));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        let mut textures = p.into_inner();
+                        self.drain_tex_inbox(&mut textures);
+                        if textures.take_out(index) {
+                            TABLED_WRITES[1].fetch_add(1, Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -2759,17 +2833,38 @@ impl HostHeap {
         if !(texture && !read_now) && !self.queued.may(index) {
             return;
         }
-        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        let op = if texture && !read_now {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            TexInboxOp::Written(index, frame, due, seen)
         } else {
-            textures.remove(index);
+            TexInboxOp::Remove(index)
+        };
+        match self.textures.try_lock() {
+            Ok(mut textures) => {
+                self.drain_tex_inbox(&mut textures);
+                match op {
+                    TexInboxOp::Written(index, frame, due, seen) => textures.written(index, frame, due, seen),
+                    TexInboxOp::Remove(index) => textures.remove(index),
+                    TexInboxOp::TakeOut(_) => unreachable!(),
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.push_tex_inbox(op);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut textures = p.into_inner();
+                self.drain_tex_inbox(&mut textures);
+                match op {
+                    TexInboxOp::Written(index, frame, due, seen) => textures.written(index, frame, due, seen),
+                    TexInboxOp::Remove(index) => textures.remove(index),
+                    TexInboxOp::TakeOut(_) => unreachable!(),
+                }
+            }
         }
     }
 
@@ -2888,9 +2983,27 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, _) in &stale {
-                textures.remove(slot);
+            match self.textures.try_lock() {
+                Ok(mut textures) => {
+                    self.drain_tex_inbox(&mut textures);
+                    for &(slot, _) in &stale {
+                        textures.remove(slot);
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut inbox = self.tex_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(slot, _) in &stale {
+                        inbox.push(TexInboxOp::Remove(slot));
+                    }
+                    self.tex_inbox_pending.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let mut textures = p.into_inner();
+                    self.drain_tex_inbox(&mut textures);
+                    for &(slot, _) in &stale {
+                        textures.remove(slot);
+                    }
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -2898,10 +3011,19 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
+            let word = stride.unwrap_or(0) | kind;
+            let address = view.and_then(view_address).unwrap_or(0);
+            if word != 0 || address != 0 {
+                self.strides_nonzero.put(index);
+                // SAFETY: inside the mapping; shaders read it while we write (a
+                // dword, either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+                write_view_address_raw(*data, index, address);
+            } else if self.strides_nonzero.remove(index) {
+                // SAFETY: slot previously held a non-zero stride/address; zero it.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+                write_view_address_raw(*data, index, 0);
+            }
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -3703,7 +3825,7 @@ impl HostHeap {
     /// `index` at `frame`, in a few words (diagnostics).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn texture_slot_state(&self, index: u32, frame: u64) -> String {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let textures = self.lock_textures();
         match textures.slots.get(&index) {
             None => "not queued".into(),
             Some(w) => format!(
@@ -3987,12 +4109,19 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
+#[cfg(test)]
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
-    use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+    use victory_shader::emit::SLOT_STRIDES_COUNT;
     if index >= SLOT_STRIDES_COUNT {
         return;
     }
     let address = view.and_then(view_address).unwrap_or(0);
+    write_view_address_raw(data, index, address);
+}
+
+#[inline]
+fn write_view_address_raw(data: usize, index: u32, address: u64) {
+    use victory_shader::emit::VIEW_ADDRESSES;
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).
