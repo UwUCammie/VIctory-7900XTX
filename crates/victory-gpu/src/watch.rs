@@ -760,16 +760,15 @@ fn spread() -> bool {
 
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
 /// [`spread`] and there are enough; what each returns, in order.
-fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+fn spread_each<T: Send + Sync>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if !spread() || n < 4 {
         return (0..n).map(each).collect();
     }
-    let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let out: Vec<std::sync::OnceLock<T>> = (0..n).map(|_| std::sync::OnceLock::new()).collect();
     crate::land::each_under(n, &|i| {
-        let v = each(i);
-        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+        let _ = out[i].set(each(i));
     });
-    out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    out.into_iter().filter_map(std::sync::OnceLock::into_inner).collect()
 }
 
 /// The pages of `[first, last)` the kernel says were written since it was

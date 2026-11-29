@@ -3025,13 +3025,29 @@ impl HostHeap {
                 }
             }
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        // Skip redundant `resource::buffer_bytes` global-lock lookups for views
+        // already known to be textures (except RTAS descriptors, dim == 22) or
+        // constant buffers (which have no stride, view_kind, or buffer_range).
+        let is_const = matches!(view, Some(View::Constant(..)));
+        let is_rtas = matches!(
+            view,
+            Some(View::Shader(_, Some(desc))) if desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+        );
+        let (stride, kind, address) = if is_const {
+            (None, 0u32, 0u64)
+        } else if texture && !is_rtas {
+            (None, view.map_or(0, view_kind), 0u64)
+        } else {
+            (
+                view.and_then(view_stride),
+                view.map_or(0, view_kind),
+                view.and_then(view_address).unwrap_or(0),
+            )
+        };
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             let word = stride.unwrap_or(0) | kind;
-            let address = view.and_then(view_address).unwrap_or(0);
             if word != 0 || address != 0 {
                 self.strides_nonzero.put(index);
                 // SAFETY: inside the mapping; shaders read it while we write (a

@@ -2538,8 +2538,8 @@ struct DeferredSummary {
     refresh_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Deduplicated `(shadow, from, to)` across all `Step::GpuWrite` in `copies`.
     gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// Pre-folded `(key, min_from_before_write, max_to_before_write, written)` for `Batch::refresh_front`.
-    front_copies: Vec<(usize, usize, usize, bool)>,
+    /// Pre-folded `(shadow, min_from_before_write, max_to_before_write, written)` for `Batch::refresh_front`.
+    front_copies: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
     /// Textures touched by `Step::Texture` in recorded order, for `Batch::refresh_front`.
     front_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
@@ -2586,11 +2586,11 @@ impl Deferred {
                             self.summary.refresh_spans.push((shadow.clone(), *address, end));
                         }
                     }
-                    let fi = if self.summary.front_copies.get(last_front).is_some_and(|c| c.0 == key) {
+                    let fi = if self.summary.front_copies.get(last_front).is_some_and(|c| std::sync::Arc::as_ptr(&c.0) as usize == key) {
                         last_front
                     } else {
                         *front_idx.entry(key).or_insert_with(|| {
-                            self.summary.front_copies.push((key, usize::MAX, 0, false));
+                            self.summary.front_copies.push((shadow.clone(), usize::MAX, 0, false));
                             self.summary.front_copies.len() - 1
                         })
                     };
@@ -2607,11 +2607,11 @@ impl Deferred {
                     if seen_writes.insert((key, *address, end)) {
                         self.summary.gpu_writes.push((shadow.clone(), *address, end));
                     }
-                    let fi = if self.summary.front_copies.get(last_front).is_some_and(|c| c.0 == key) {
+                    let fi = if self.summary.front_copies.get(last_front).is_some_and(|c| std::sync::Arc::as_ptr(&c.0) as usize == key) {
                         last_front
                     } else {
                         *front_idx.entry(key).or_insert_with(|| {
-                            self.summary.front_copies.push((key, usize::MAX, 0, false));
+                            self.summary.front_copies.push((shadow.clone(), usize::MAX, 0, false));
                             self.summary.front_copies.len() - 1
                         })
                     };
@@ -2666,7 +2666,7 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -7352,78 +7352,90 @@ impl HostList {
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+        if syncs.is_empty() && uploads.is_empty() {
+            for (_key, (first, last, copy)) in states.iter() {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                if real != *first {
+                    barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+                }
+            }
+            if barriers.is_empty() {
+                return None;
+            }
+        } else {
+            let mut copying: ByCopy<u32> = ByCopy::with_capacity_and_hasher(syncs.len() * 2 + uploads.len(), Default::default());
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, state);
+                    if real != state {
+                        to_copy.push(transition(
                             &texture.texture,
-                            host_state(state),
                             host_state(real),
+                            host_state(state),
                         ));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(
+                                &texture.texture,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        for (upload, first_upload) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            // A texture cut from a block may lie where another did: what the card
-            // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
-            }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
+            for (upload, first_upload) in uploads {
+                let copy = &upload.copy;
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                // A texture cut from a block may lie where another did: what the card
+                // holds of that one is done with before the first upload into this one.
+                if crate::pool::on() && *first_upload {
+                    aliasing.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                // SAFETY: a borrowed pointer the barrier never releases.
+                                pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                            }),
+                        },
+                    });
                 }
-            } else {
-                copying.insert(key, COPY_DEST);
+                let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if real != COPY_DEST {
+                    to_copy.push(transition(
+                        &copy.texture,
+                        host_state(real),
+                        host_state(COPY_DEST),
+                    ));
+                    copying.insert(key, COPY_DEST);
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(
+                            &copy.texture,
+                            host_state(COPY_DEST),
+                            host_state(real),
+                        ));
+                    }
+                } else {
+                    copying.insert(key, COPY_DEST);
+                }
             }
-        }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
-            return None;
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
+            if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+                return None;
+            }
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
@@ -9024,13 +9036,34 @@ impl Batch {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         let textures = wide_textures();
-        // Each list pre-folded its refreshes, writes, and texture uploads into
-        // `DeferredSummary` on worker threads during `HostList::close`: join the
-        // compact summaries directly without rescanning `deferred.copies`.
-        let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut at: ByCopy<usize> = ByCopy::default();
-        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-        let mut given: Vec<u32> = Vec::new();
+        // Fast path for single-list submissions: `summary.front_copies` is already
+        // deduplicated per shadow with `Arc<Shadow>` inline — zero HashMaps needed.
+        if runs.len() == 1 {
+            let mut deferred = runs[0].deferred();
+            let summary = deferred.ensure_summary();
+            if textures {
+                for staging in &summary.front_textures {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
+                    }
+                }
+            }
+            let mut spans = Vec::with_capacity(summary.front_copies.len());
+            for (shadow, from, to, _) in &summary.front_copies {
+                if *from < *to {
+                    spans.push((shadow.clone(), *from, *to));
+                }
+            }
+            drop(deferred);
+            planning.next("refreshes in front: the spans");
+            self.refresh_spans(spans, due, planning);
+            return;
+        }
+        // Multi-list submissions: fold `front_copies` directly with a single index
+        // map (`at`), avoiding the redundant `shadows` HashMap and `refresh_spans` pass.
+        let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(128, Default::default());
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(128);
+        let mut given: Vec<u32> = Vec::with_capacity(128);
         let mut part = 1u32;
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
@@ -9045,30 +9078,23 @@ impl Batch {
                     }
                 }
             }
-            for (shadow, _, _) in &summary.refresh_spans {
+            for (shadow, from, to, written) in &summary.front_copies {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
-                shadows.entry(key).or_insert_with(|| shadow.clone());
-            }
-            for &(key, from, to, written) in &summary.front_copies {
                 let i = *at.entry(key).or_insert_with(|| {
-                    spans.push((key, usize::MAX, 0));
+                    spans.push((shadow.clone(), usize::MAX, 0));
                     given.push(0);
                     spans.len() - 1
                 });
-                if given[i] != part && from < to {
-                    (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+                if given[i] != part && *from < *to {
+                    (spans[i].1, spans[i].2) = (spans[i].1.min(*from), spans[i].2.max(*to));
                 }
-                if written {
+                if *written {
                     given[i] = part;
                 }
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = spans
-            .into_iter()
-            .filter(|s| s.1 < s.2)
-            .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
-            .collect();
+        spans.retain(|s| s.1 < s.2);
         self.refresh_spans(spans, due, planning);
     }
 
@@ -9082,6 +9108,7 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
