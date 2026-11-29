@@ -1791,6 +1791,44 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// A shared read guard on the write-watch journal so a batch of lock-free
+/// [`Shadow::nothing_new_with`] checks can amortize `JOURNAL.read()` across
+/// a chunk of spans without acquiring any other lock while held.
+pub(crate) struct JournalReader(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_reader() -> JournalReader {
+    JournalReader(journal())
+}
+
+impl JournalReader {
+    /// Checks whether every page of `[start, end)` is covered by the write-watch
+    /// bits or ahead asking and has no note newer than `floor` (`floor > 0`).
+    /// Returns `false` if any page needs a per-page check or a kernel asking.
+    pub(crate) fn nothing_new_floor(&self, start: usize, end: usize, floor: u64) -> bool {
+        if floor == 0 {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known && !self.0.ahead.holds(first, last) {
+            return false;
+        }
+        self.0.notes.all_below(first, last, floor, |_, _| false)
+    }
+}
+
+/// Single-span helper for [`JournalReader::nothing_new_floor`].
+pub(crate) fn nothing_new_floor(start: usize, end: usize, floor: u64) -> bool {
+    if floor == 0 {
+        return false;
+    }
+    journal_reader().nothing_new_floor(start, end, floor)
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was

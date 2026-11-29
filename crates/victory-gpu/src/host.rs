@@ -9106,6 +9106,15 @@ impl Batch {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
+            // Fast lock-free pass under a single shared JOURNAL read guard;
+            // drop the guard before falling back to locked per-page checks.
+            if !spans.is_empty() {
+                let jr = crate::watch::journal_reader();
+                spans.retain(|(shadow, from, to)| {
+                    shadow.nothing_new_with(*from, *to - *from, &jr) != Some(true)
+                });
+                drop(jr);
+            }
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
@@ -9139,14 +9148,48 @@ impl Batch {
                 due[i].refresh();
                 return;
             };
+            let base = chunk * span_chunk;
             let end = ((chunk + 1) * span_chunk).min(spans.len());
-            for (shadow, from, to) in &spans[chunk * span_chunk..end] {
-                if many && shadow.nothing_new(*from, *to - *from) {
-                    #[cfg(feature = "diagnostics")]
-                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                    continue;
+            let slice = &spans[base..end];
+            if many {
+                // Amortize JOURNAL.read() across up to 32 spans without holding
+                // any Shadow mutex while the journal read guard is live.
+                let mut need_mask = 0u32;
+                #[cfg(feature = "diagnostics")]
+                let mut known_clean = 0u64;
+                {
+                    let jr = crate::watch::journal_reader();
+                    for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                        match shadow.nothing_new_with(*from, *to - *from, &jr) {
+                            Some(true) => {
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    known_clean += 1;
+                                }
+                            }
+                            _ => need_mask |= 1u32 << k,
+                        }
+                    }
                 }
-                Self::update(shadow, *from, *to);
+                #[cfg(feature = "diagnostics")]
+                if known_clean > 0 {
+                    FLUSHES[2].fetch_add(known_clean, Ordering::Relaxed);
+                }
+                while need_mask != 0 {
+                    let k = need_mask.trailing_zeros() as usize;
+                    need_mask &= need_mask - 1;
+                    let (shadow, from, to) = &slice[k];
+                    if shadow.nothing_new(*from, *to - *from) {
+                        #[cfg(feature = "diagnostics")]
+                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Self::update(shadow, *from, *to);
+                }
+            } else {
+                for (shadow, from, to) in slice {
+                    Self::update(shadow, *from, *to);
+                }
             }
         });
         if ahead {

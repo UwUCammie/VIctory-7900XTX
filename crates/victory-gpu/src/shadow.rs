@@ -59,6 +59,11 @@ pub(crate) struct Shadow {
     len: u64,
     /// Page and range notes are read and updated under the same lock.
     copied: Mutex<CopyNotes>,
+    /// Lock-free seqlock mirror of `copied.ranges` (written only under `copied`'s
+    /// lock; odd sequence = update in progress). Lets `nothing_new_with` skip
+    /// `copied.lock()` for the ~88% of spans that are already up to date.
+    ranged_seq: std::sync::atomic::AtomicU32,
+    ranged: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, AtomicU64); 2],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3415,6 +3420,11 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(CopyNotes { pages: vec![0; pages as usize], ranges: Default::default() }),
+            ranged_seq: std::sync::atomic::AtomicU32::new(0),
+            ranged: [
+                (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), AtomicU64::new(0)),
+                (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), AtomicU64::new(0)),
+            ],
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4260,6 +4270,72 @@ impl Shadow {
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    /// Lock-free read of `copied.ranges` via seqlock; returns the latest asking
+    /// after which a range covering `[from, to)` was taken whole, or 0 if none
+    /// (or if contended, in which case the caller falls back to `copied.lock()`).
+    #[inline]
+    fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
+        for _ in 0..4 {
+            let s0 = self.ranged_seq.load(Ordering::Acquire);
+            if s0 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut best = 0u64;
+            for r in &self.ranged {
+                let f = r.0.load(Ordering::Relaxed);
+                let t = r.1.load(Ordering::Relaxed);
+                let at = r.2.load(Ordering::Relaxed);
+                if at != 0 && f <= from && to <= t && at > best {
+                    best = at;
+                }
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.ranged_seq.load(Ordering::Relaxed) == s0 {
+                return best;
+            }
+        }
+        0
+    }
+
+    /// Lock-free fast check using an already-held [`crate::watch::JournalReader`].
+    /// Acquires no mutexes while `j` is held (preserving lock ordering).
+    /// Returns `Some(true)` if the span is definitely up to date, `Some(false)`
+    /// if it is unwatched and needs updating, or `None` if the caller must drop
+    /// `j` and fall back to the per-page [`Shadow::nothing_new`].
+    pub(crate) fn nothing_new_with(
+        &self,
+        address: usize,
+        len: usize,
+        j: &crate::watch::JournalReader,
+    ) -> Option<bool> {
+        if self.place.is_some() {
+            return Some(true);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Some(true);
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return Some(false);
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let floor = self.ranged_lockfree(from, to);
+        if floor != 0 && j.nothing_new_floor(from, to, floor) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return Some(true);
+        }
+        None
+    }
+
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
@@ -4277,6 +4353,16 @@ impl Shadow {
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
+        }
+        let floor = self.ranged_lockfree(from, to);
+        if floor != 0 && crate::watch::nothing_new_floor(from, to, floor) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
@@ -4480,6 +4566,15 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            let seq = self.ranged_seq.load(Ordering::Relaxed);
+            self.ranged_seq.store(seq.wrapping_add(1), Ordering::Release);
+            std::sync::atomic::fence(Ordering::Release);
+            for (dst, &(f, t, at)) in self.ranged.iter().zip(ranged.iter()) {
+                dst.0.store(f, Ordering::Relaxed);
+                dst.1.store(t, Ordering::Relaxed);
+                dst.2.store(at, Ordering::Relaxed);
+            }
+            self.ranged_seq.store(seq.wrapping_add(2), Ordering::Release);
         }
         bytes
     }

@@ -31,6 +31,7 @@ pub(crate) struct TablePlan {
     // declaration order for resource reads, writes, and transitions.
     direct: Box<[UsedResource]>,
     // Total table declarations, part of the fresh-table reader key.
+    #[cfg_attr(not(test), allow(dead_code))]
     declaration_count: usize,
 }
 
@@ -803,9 +804,25 @@ fn heap_spread() -> bool {
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// ([`State::heap_buffers`]), stored as a compact sparse-set partitioned by
+/// `slot % HEAP_ROUND` so iterating active ranges touches only populated slots
+/// (~1.6 MB instead of scanning a 29+ MB sparse table of 1.2M slots every frame)
+/// and `forget_part` clears one bucket directly.
+struct HeapRanges<T> {
+    /// For each slot index: index into `by_part[slot % HEAP_ROUND]`, or `u32::MAX` when absent.
+    pos: Vec<u32>,
+    /// Populated `(slot, range)` entries partitioned by `slot as usize % HEAP_ROUND`.
+    by_part: [Vec<(u32, (T, u64, u64))>; HEAP_ROUND as usize],
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self {
+            pos: Vec::new(),
+            by_part: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -828,30 +845,89 @@ pub(crate) struct BufferSweep {
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
+    fn clear(&mut self) {
+        for bucket in &mut self.by_part {
+            for (slot, _) in bucket.drain(..) {
+                if let Some(p) = self.pos.get_mut(slot as usize) {
+                    *p = u32::MAX;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, slot: u32) -> bool {
+        self.pos.get(slot as usize).is_some_and(|&p| p != u32::MAX)
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
-            return;
+        let idx = slot as usize;
+        let bucket = &mut self.by_part[idx % (HEAP_ROUND as usize)];
+        match range {
+            None => {
+                let Some(pos) = self.pos.get_mut(idx) else {
+                    return;
+                };
+                if *pos == u32::MAX {
+                    return;
+                }
+                let remove_at = *pos as usize;
+                *pos = u32::MAX;
+                bucket.swap_remove(remove_at);
+                if let Some((moved_slot, _)) = bucket.get(remove_at) {
+                    self.pos[*moved_slot as usize] = remove_at as u32;
+                }
+            }
+            Some(val) => {
+                if idx >= self.pos.len() {
+                    self.pos.resize(idx + 1, u32::MAX);
+                }
+                let existing = self.pos[idx];
+                if existing != u32::MAX {
+                    bucket[existing as usize].1 = val;
+                } else {
+                    let at = bucket.len() as u32;
+                    bucket.push((slot, val));
+                    self.pos[idx] = at;
+                }
+            }
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
-        }
-        self.0[slot] = range;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        if parts == HEAP_ROUND as u32 {
+            let bucket = &mut self.by_part[part as usize];
+            for (slot, _) in bucket.drain(..) {
+                self.pos[slot as usize] = u32::MAX;
+            }
+            return;
+        }
+        for bucket in &mut self.by_part {
+            let mut i = 0;
+            while i < bucket.len() {
+                let slot = bucket[i].0;
+                if slot % parts == part {
+                    self.pos[slot as usize] = u32::MAX;
+                    bucket.swap_remove(i);
+                    if let Some((moved_slot, _)) = bucket.get(i) {
+                        self.pos[*moved_slot as usize] = i as u32;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.by_part.iter().flat_map(|b| b.iter().map(|(_, r)| r))
     }
 }
 
@@ -864,7 +940,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -875,7 +951,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(!ranges.contains(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -894,7 +970,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1076,7 +1152,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
@@ -1162,7 +1238,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+        crate::host::ByCopy::with_capacity_and_hasher(4096, Default::default());
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
@@ -1183,22 +1260,31 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
-            {
-                next_unwatched.insert(id, (last, low, high));
-                continue;
+    let span_count = spans.len();
+    let mut found = Vec::with_capacity(span_count);
+    if every > 1 {
+        let mut next_unwatched = std::collections::HashMap::new();
+        for (shadow, from, to) in spans.into_values() {
+            if shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= from && to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, from, to));
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        *unwatched = next_unwatched;
+    } else {
+        for (shadow, from, to) in spans.into_values() {
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
+        }
     }
-    *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1215,7 +1301,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies = span_count,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -3938,6 +4024,7 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            let has_half = !half.is_empty() && half.iter().any(|&(s, _)| s == slot);
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -3947,14 +4034,17 @@ impl State {
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
-                    if half.contains(&(slot, k * 8)) {
+                    if has_half && half.contains(&(slot, k * 8)) {
                         h.add([0x6861_6c66, k, 1]);
                     }
                 }
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.declaration_count, STORES.get(), TESTED_DEPTH.get().0);
+            // `plan` is a unique `&TablePlan` whose alignment >= 2 lets bit 0 pack `STORES`.
+            const { assert!(std::mem::align_of::<TablePlan>() >= 2) };
+            let tested_depth = TESTED_DEPTH.get().0;
+            let reader = (std::ptr::from_ref(plan) as usize | usize::from(STORES.get()), tested_depth);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -3962,12 +4052,12 @@ impl State {
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
                     && known.epoch == list.epoch()
-                    && let Some((_, depth)) = known.ready[..usize::from(known.ready_len)]
+                    && let Some(pos) = known.ready[..usize::from(known.ready_len)]
                         .iter()
-                        .find(|(r, _)| *r == reader)
+                        .position(|r| *r == reader)
                 {
-                    if *depth {
-                        TESTED_DEPTH.set((reader.3, true));
+                    if known.ready_depth & (1u8 << pos) != 0 {
+                        TESTED_DEPTH.set((tested_depth, true));
                     }
                     made.push((slot, first * 32));
                     continue;
@@ -3993,17 +4083,21 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                if once {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready_len = 0;
+                        known.ready_depth = 0;
                     }
                     let len = usize::from(known.ready_len);
                     if len < known.ready.len() {
-                        known.ready[len] = (reader, depth);
+                        known.ready[len] = reader;
+                        if depth {
+                            known.ready_depth |= 1u8 << len;
+                        }
                         known.ready_len += 1;
                     }
                 }
@@ -4060,7 +4154,7 @@ impl State {
                 // The cache uses the title's format. Half moves need the
                 // unsigned view made in the table path below.
                 if list_views
-                    && !half.contains(&(slot, k * 8))
+                    && !(has_half && half.contains(&(slot, k * 8)))
                     && let Some(words) = crate::descriptor::record_at(handle)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -4929,15 +5023,18 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 /// Inline zero-drop storage avoids heap-allocating a `Vec` per fresh table.
 #[derive(Clone, Copy)]
+/// A table snapshot made afresh in a list (`State::fresh_tables`).
+/// Kept compact (80 bytes instead of 280 bytes) so table caches stay hot in L1/L2.
 struct FreshTable {
     first: u32,
     ready_len: u8,
+    /// Bitmask over `0..ready_len`: whether that reader read the tested depth target.
+    ready_depth: u8,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
-    /// these readers (a stage's list of what it reads, whether it stores, the
-    /// tested depth target) read were brought up to date, and whether that read the
-    /// tested depth target.
+    /// these readers (a stage's `TablePlan` pointer with `stores` in bit 0,
+    /// and the tested depth target) read were brought up to date.
     epoch: u64,
-    ready: [((usize, usize, bool, usize), bool); 8],
+    ready: [(usize, usize); 4],
 }
 
 impl FreshTable {
@@ -4946,8 +5043,9 @@ impl FreshTable {
         Self {
             first,
             ready_len: 0,
+            ready_depth: 0,
             epoch: 0,
-            ready: [((0, 0, false, 0), false); 8],
+            ready: [(0, 0); 4],
         }
     }
 }
@@ -4999,6 +5097,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 }
             }
         }
+        // Buffer views never have texture aliases, host texture copies, depth twins,
+        // or host texture state transitions: skip the texture match below.
+        return;
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
