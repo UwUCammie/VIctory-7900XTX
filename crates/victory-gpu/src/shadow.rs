@@ -64,6 +64,8 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Fast mirror of `!pending.is_empty()`, updated under `pending`'s lock.
+    has_pending: std::sync::atomic::AtomicBool,
     /// With `VICTORY_WC_NO_BACK=1`: ranges shaders wrote and that were not
     /// copied back ([`crate::wc::no_back`]): title memory there is older
     /// than the copy for good, so a refresh that cannot tell what the CPU
@@ -857,8 +859,11 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy: Vec<(usize, usize)> = if shadow.has_pending.load(Ordering::Acquire) {
+            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect()
+        } else {
+            Vec::new()
+        };
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -1599,9 +1604,18 @@ struct Workers {
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
+/// most (0, the default: not at all; A/B-able): asleep, a thread is woken in
+/// 50 us and more, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_WIDE_SPIN"))
+            && !crate::ab::on(bit)
+        {
+            return;
+        }
+    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     if most == 0 {
@@ -3325,6 +3339,7 @@ impl Shadow {
             copied: Mutex::new(CopyNotes { pages: vec![0; pages as usize], ranges: Default::default() }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
             card_owned: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3404,6 +3419,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3428,6 +3444,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3717,6 +3734,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3774,13 +3792,14 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3797,7 +3816,7 @@ impl Shadow {
     pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -3841,7 +3860,7 @@ impl Shadow {
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || !self.has_pending.load(Ordering::Acquire) {
             return false;
         }
         let busy: Vec<(usize, usize)> = self
@@ -4115,14 +4134,17 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Ranges the card keeps (`VICTORY_WC_NO_BACK`): left out where the
         // write watch cannot say which pages the CPU wrote, so a whole copy
         // would put the title's old bytes over what shaders wrote.
@@ -4173,7 +4195,9 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5140,6 +5164,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5218,10 +5243,25 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
+/// MRU safe-range entries a thread remembers (`VICTORY_FIND_RANGE`): covers
+/// thousands of distinct sub-ranges (such as per-draw CBVs) inside the same
+/// title buffer without missing the exact `(address, len)` cache.
+const FOUND_RANGES_MOST: usize = 8;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+
+/// Safe sub-range `(start, limit, end, changed, shadow)` of a [`BUFFERS`]
+/// entry: for any `[a, e)` with `start <= a < limit` and `e <= end`, no other
+/// key in `BUFFERS` can match ahead of this entry while `BUFFERS_CHANGED == changed`.
+struct FoundRange {
+    start: u64,
+    limit: u64,
+    end: u64,
+    changed: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5229,11 +5269,18 @@ thread_local! {
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// MRU safe sub-ranges of [`BUFFERS`] entries (`VICTORY_FIND_RANGE`).
+    static FOUND_RANGES: std::cell::RefCell<Vec<FoundRange>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
 fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
+}
+
+/// Whether [`FOUND_RANGES`] is kept (`VICTORY_FIND_RANGE=0`: not).
+fn find_range() -> bool {
+    crate::toggled!("VICTORY_FIND_RANGE")
 }
 
 fn found_at(address: u64, len: u64) -> usize {
@@ -5243,11 +5290,29 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+    let shadow = if find_range() {
+        FOUND_RANGES.with(|f| {
+            let mut f = f.borrow_mut();
+            let pos = f
+                .iter()
+                .position(|r| r.changed == changed && address >= r.start && address < r.limit && end <= r.end)?;
+            let got = f[pos].shadow.upgrade()?;
+            if pos > 0 {
+                f[..=pos].rotate_right(1);
+            }
+            Some(got)
+        })
+    } else {
+        None
+    }
+    .or_else(|| {
+        FOUND.with(|f| {
+            let f = f.borrow();
+            let (a, n, at, shadow) = f.get(found_at(address, len))?;
+            ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        })
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
@@ -5263,6 +5328,26 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
             f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
+/// Remembers a safe sub-range `[start, limit)` (with entry ending at `end`)
+/// while `changed` was the count.
+fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND_RANGES.with(|f| {
+        let mut f = f.borrow_mut();
+        if let Some(pos) = f.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
+            f[pos].changed = changed;
+            f[pos].shadow = Arc::downgrade(shadow);
+            if pos > 0 {
+                f[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        if f.len() == FOUND_RANGES_MOST {
+            f.pop();
+        }
+        f.insert(0, FoundRange { start, limit, end, changed, shadow: Arc::downgrade(shadow) });
     });
 }
 
@@ -5415,10 +5500,24 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { end: entry_end, shadow: Some(shadow) })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                    let mut ranged = false;
+                    if find_range() {
+                        let next = map
+                            .range((std::ops::Bound::Excluded(*key), std::ops::Bound::Unbounded))
+                            .next()
+                            .map(|(nk, _)| nk.0);
+                        if next != Some(key.0) {
+                            remember_range(key.0, next.unwrap_or(u64::MAX), *entry_end, changed, shadow);
+                            ranged = true;
+                        }
+                    }
+                    if !ranged {
+                        remember(address, len, changed, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }

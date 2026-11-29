@@ -261,9 +261,23 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    let narrow = super::narrow_list(l);
+    record_with(c, l, narrow.as_ref(), (dst, before), budget, sources, jobs);
+}
+
+pub(super) fn record_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    narrow: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
@@ -278,11 +292,10 @@ pub(super) fn record(
     // before it and no more (its place in `dst` is its own,
     // `HostList::batch_place`: no execution before it reads there), and
     // what reads its records waits for the pass alone.
-    let narrow = super::narrow_list(l);
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        match &narrow {
+        match narrow {
             Some(l7) => super::wait(l7, super::COMPUTE, super::COMPUTE),
             None => l.ResourceBarrier(&[
                 uav_barrier(),
@@ -300,7 +313,7 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        match &narrow {
+        match narrow {
             Some(l7) => super::wait(l7, super::COMPUTE, super::READ),
             None => l.ResourceBarrier(&[after]),
         }
