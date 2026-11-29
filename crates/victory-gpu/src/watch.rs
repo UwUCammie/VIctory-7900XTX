@@ -1147,6 +1147,148 @@ fn one_wave() -> bool {
     *ON
 }
 
+/// Whether [`ask_one_wave`] groups ranges per virtual-memory reservation and
+/// caches reservation bounds + write-watch support (`VICTORY_ASK_RESERVATION=0`
+/// disables; on by default).
+fn ask_reservation() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_RESERVATION") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_RESERVATION").is_none_or(|v| v != "0"))
+}
+
+/// Cached virtual-memory reservation spans: `base_page -> (end_page, watched)`.
+/// Populated via `VirtualQuery` + [`allocation_end`] (works on both Wine and
+/// Windows) and invalidated per overlapping range when title memory is
+/// allocated, remapped, unmapped, or freed.
+static RES_CACHE: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
+static RES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Invalidates cached reservation entries overlapping `[at, at + len)` (or the
+/// single reservation covering `at` when `len == 0`).
+fn invalidate_res_range(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Acquire;
+    if RES_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = if len == 0 {
+        first.saturating_add(1)
+    } else {
+        at.saturating_add(len).div_ceil(PAGE)
+    };
+    if first >= last {
+        return;
+    }
+    // Fast read-only check: texture view remaps rarely overlap cached private
+    // buffer reservations, so avoid the exclusive write lock when disjoint.
+    {
+        let map = RES_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let hit = map
+            .range(..last)
+            .next_back()
+            .is_some_and(|(_, &(end, _))| end > first);
+        if !hit {
+            return;
+        }
+    }
+    let mut map = RES_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let mut stale = Vec::new();
+    for (&base, &(end, _)) in map.range(..last).rev() {
+        if end <= first {
+            break;
+        }
+        stale.push(base);
+    }
+    if !stale.is_empty() {
+        for base in stale {
+            map.remove(&base);
+        }
+        RES_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Queries the virtual-memory reservation holding `page`:
+/// `(base_page, end_page, is_private)`.
+fn reservation_of(page: usize) -> Option<(usize, usize, bool)> {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain old data filled by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer.
+    let n = unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 {
+        return None;
+    }
+    let base = info.AllocationBase as usize;
+    if base == 0 {
+        return None;
+    }
+    let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    let end = allocation_end(base, region_end.saturating_sub(1).max(base)).max(region_end);
+    let base_page = base / PAGE;
+    let end_page = end / PAGE;
+    (end_page > base_page).then_some((base_page, end_page, info.Type == MEM_PRIVATE))
+}
+
+/// Looks up `(base_page, end_page, watched)` for `page`, querying and caching
+/// on miss.
+fn cached_reservation_of(page: usize) -> Option<(usize, usize, bool)> {
+    {
+        let map = RES_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((&base, &(end, watched))) = map.range(..=page).next_back()
+            && page < end
+        {
+            return Some((base, end, watched));
+        }
+    }
+    let (base, end, private) = reservation_of(page)?;
+    let mut map = RES_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    // Clear any stale entries overlapping `[base, end)`.
+    let mut stale = Vec::new();
+    for (&b, &(e, _)) in map.range(..end).rev() {
+        if e <= base {
+            break;
+        }
+        stale.push(b);
+    }
+    for b in stale {
+        map.remove(&b);
+    }
+    map.insert(base, (end, private));
+    RES_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+    Some((base, end, private))
+}
+
+/// If `[first_page, last_page)` is a single contiguously committed region inside
+/// `res_base` yet `GetWriteWatch` refused it, the reservation was not created
+/// with `MEM_WRITE_WATCH`: mark it unwatched in [`RES_CACHE`] so future
+/// [`ask_one_wave`] calls skip it without syscalls.
+fn mark_reservation_unwatched(res_base: usize, first_page: usize, last_page: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if res_base == 0 || first_page >= last_page {
+        return;
+    }
+    // SAFETY: plain old data filled by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer.
+    if unsafe { VirtualQuery((first_page * PAGE) as *const _, &mut info, size_of_val(&info)) } == 0 {
+        return;
+    }
+    if info.AllocationBase as usize / PAGE != res_base || info.State != MEM_COMMIT {
+        return;
+    }
+    let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    if region_end < last_page * PAGE {
+        return;
+    }
+    let mut map = RES_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&res_base) {
+        entry.1 = false;
+    }
+}
+
 /// [`ask_ahead_held`] of `merged` and [`ask_rest`] of `ranges` as one wave
 /// ([`one_wave`]), the asking held. After Some1sm/clankerVI 802160fdd.
 fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
@@ -1160,16 +1302,37 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
     const CHUNK: usize = (16 << 20) / PAGE;
     enum Task {
         Run(std::ops::Range<usize>),
-        Chunk(usize, usize),
+        Chunk(usize, usize, usize),
     }
     let mut tasks: Vec<Task> = Vec::new();
     let mut singles: Vec<(usize, usize)> = Vec::new();
+    let by_res = ask_reservation();
+    let mut reservation: Option<(usize, usize, bool)> = None;
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let (res_base, limit) = if by_res {
+            if reservation.is_none_or(|(_, end, _)| first >= end) {
+                reservation = cached_reservation_of(first);
+            }
+            match reservation {
+                Some((_, _, false)) => {
+                    i += 1;
+                    continue;
+                }
+                Some((base, end, true)) => (base, end),
+                None => (0, last),
+            }
+        } else {
+            (0, usize::MAX)
+        };
         let mut k = i + 1;
-        while k < pieces.len() && pieces[k].0 <= last + AHEAD_GAP && last.max(pieces[k].1) - first <= AHEAD_MAX {
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && (!by_res || (last <= limit && pieces[k].1 <= limit))
+        {
             last = last.max(pieces[k].1);
             k += 1;
         }
@@ -1180,18 +1343,18 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
             let mut p = first;
             while p < last {
                 let next = (p + CHUNK).min(last);
-                tasks.push(Task::Chunk(p, next));
+                tasks.push(Task::Chunk(p, next, res_base));
                 p = next;
             }
         }
         i = k;
     }
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for (a, w) in spread_each(tasks.len(), |t| {
-        let (mut a, mut w) = (Vec::new(), Vec::new());
+    let (mut asked, mut written, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    for (a, w, r) in spread_each(tasks.len(), |t| {
+        let (mut a, mut w, mut r) = (Vec::new(), Vec::new(), Vec::new());
         match &tasks[t] {
             Task::Run(range) => ask_run(&pieces[range.clone()], &mut a, &mut w),
-            &Task::Chunk(first, last) => {
+            &Task::Chunk(first, last, res_base) => {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
                 let found = kernel_written(first, last);
@@ -1200,13 +1363,23 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
                 if let Some(pages) = found {
                     w.extend(pages);
                     a.push((first, last));
+                } else if res_base != 0 {
+                    r.push((res_base, first, last));
                 }
             }
         }
-        (a, w)
+        (a, w, r)
     }) {
         asked.extend(a);
         written.extend(w);
+        refused.extend(r);
+    }
+    if !refused.is_empty() {
+        refused.sort_unstable_by_key(|&(b, _, _)| b);
+        refused.dedup_by_key(|item| item.0);
+        for (res_base, first, last) in refused {
+            mark_reservation_unwatched(res_base, first, last);
+        }
     }
     // A failed run's pieces alone are left to `writes`, as `ask_run` leaves them.
     let asked = joined_ranges(asked);
@@ -2319,6 +2492,9 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    if len != 0 {
+        invalidate_res_range(at, len);
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -3036,11 +3212,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
-            let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
-        });
+        && (PROTECTED.any(first, first + 1)
+            || (port_guard() && VIEWS.all(first, last))
+            || {
+                // (Renderer port #6: shared, a look only.)
+                let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
+                if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            });
     if !known && !is_view(start, end) {
         return None;
     }
@@ -4156,6 +4334,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    invalidate_res_range(at, len);
     crate::texback::remapped(at, len);
     let end = at.saturating_add(len);
     if guards_skip() {
@@ -4206,6 +4385,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    invalidate_res_range(at, len);
     crate::texback::remapped(at, len);
     let end = at.saturating_add(len);
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
@@ -4276,6 +4456,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    invalidate_res_range(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -7047,5 +7228,63 @@ mod rearm_tests {
         assert!(!ask_once_kept());
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Reservation-aware `ask_one_wave` separates distinct reservations, caches
+    /// non-write-watched private allocations as unwatched, and invalidates only
+    /// the freed range.
+    #[test]
+    fn ask_one_wave_groups_by_reservation_and_caches_unwatched() {
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: fresh private allocations for this test.
+        let a = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        let b = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        let plain = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(plain, 0);
+
+        ONE_WAVE_IN_TEST.set(true);
+        ask_once_end();
+        // Touch a page in each watched reservation.
+        // SAFETY: committed RW pages.
+        unsafe {
+            *(a as *mut u8) = 1;
+            *(b as *mut u8) = 2;
+        }
+        ask_once(&[(a, a + BLOCK), (b, b + BLOCK), (plain, plain + BLOCK)]);
+        assert!(ask_once_kept());
+        assert!(asked(a, a + BLOCK).is_some());
+        assert!(asked(b, b + BLOCK).is_some());
+        assert!(asked(plain, plain + BLOCK).is_none());
+        // `plain` is now cached as unwatched, while `a` and `b` stay watched.
+        assert_eq!(cached_reservation_of(plain / PAGE).map(|r| r.2), Some(false));
+        assert_eq!(cached_reservation_of(a / PAGE).map(|r| r.2), Some(true));
+        assert_eq!(cached_reservation_of(b / PAGE).map(|r| r.2), Some(true));
+
+        // Freeing `plain` invalidates only `plain` in `RES_CACHE`, keeping `a` and `b`.
+        title_memory_freed(plain, 2 * BLOCK);
+        {
+            let map = RES_CACHE.read().unwrap();
+            assert!(!map.contains_key(&(plain / PAGE)));
+            assert!(map.contains_key(&(a / PAGE)));
+            assert!(map.contains_key(&(b / PAGE)));
+        }
+        ask_once_end();
+        ONE_WAVE_IN_TEST.set(false);
+        title_memory_freed(a, 2 * BLOCK);
+        title_memory_freed(b, 2 * BLOCK);
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
