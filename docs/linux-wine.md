@@ -1547,6 +1547,11 @@ threads are each busy about 66 % of the time (run 309). Twelve of them
 (`VICTORY_THIN_THREADS=12`, run 314) made the frame slower, 33.1 ms against 29.7 with eight
 (run 315, the same town walk read from 150 s), so the eight stay.
 
+FSR 4 `quality` in place of `native` (the picture made at 1280x720, `VICTORY_FSR_4K=quality`,
+run 316, same walk and build): 30.3 ms a frame against 29.7 (run 315). The card does less
+(busy 78 % against 86, 138 W against about 160), and the frame does not come sooner: the
+pace is the processors' now. It stays `native`.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
