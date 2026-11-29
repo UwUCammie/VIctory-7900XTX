@@ -792,8 +792,22 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     ask_ahead_held(ranges, false);
 }
 
+/// Mirror of [`Journal::kept`], updated under `journal_mut()`: lets callers
+/// skip building `ask_ahead` range lists or locking `JOURNAL` when a
+/// submission's one asking already stands.
+static ASK_ONCE_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ask_once_kept() -> bool {
+    ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): skip filtering and
+    // sorting `ranges` only to discard them below.
+    if ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1025,6 +1039,12 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
@@ -1175,6 +1195,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !asked.is_empty();
+        ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(asked);
         return;
     }
@@ -1185,6 +1206,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
         j.notes.note(page, parts, now);
     }
     j.kept = !asked.is_empty();
+    ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(asked);
 }
 
@@ -1243,6 +1265,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
+        ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(ahead);
         return;
     }
@@ -1253,6 +1276,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         j.notes.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
 }
 
@@ -1314,6 +1338,12 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if !ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1322,6 +1352,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        ASK_ONCE_KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
@@ -1330,6 +1361,12 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || !ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1834,13 +1871,13 @@ impl Bits {
     }
 
     fn piece(&self, word: usize) -> Option<&BitsPiece> {
-        let piece = self.0.get(word / Bits::WORDS)?.load(std::sync::atomic::Ordering::Acquire);
+        let piece = self.0.get(word / Bits::WORDS)?.load(std::sync::atomic::Ordering::SeqCst);
         // SAFETY: null, or a piece made by `set`, which is never freed.
         unsafe { piece.as_ref() }
     }
 
     fn set(&self, block: usize) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
             return;
@@ -1848,7 +1885,7 @@ impl Bits {
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
             let piece = Box::into_raw(piece);
-            if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+            if place.compare_exchange(std::ptr::null_mut(), piece, SeqCst, Acquire).is_err() {
                 // SAFETY: made just now, and another thread's is there.
                 drop(unsafe { Box::from_raw(piece) });
             }
@@ -1865,13 +1902,13 @@ impl Bits {
 
     /// Sets it; whether it was set before (`None`: out of the address space).
     fn set_was(&self, block: usize) -> Option<bool> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
         let word = block / 64;
         let place = self.0.get(word / Bits::WORDS)?;
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
             let piece = Box::into_raw(piece);
-            if place.compare_exchange(std::ptr::null_mut(), piece, AcqRel, Acquire).is_err() {
+            if place.compare_exchange(std::ptr::null_mut(), piece, SeqCst, Acquire).is_err() {
                 // SAFETY: made just now, and another thread's is there.
                 drop(unsafe { Box::from_raw(piece) });
             }
@@ -2288,7 +2325,7 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -2519,12 +2556,6 @@ struct Guards {
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    kernel: Vec<(usize, usize)>,
-    changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
@@ -2534,6 +2565,90 @@ struct Guards {
     /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
     /// [`GUARDS`] shared.
     opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
+}
+
+/// Blocks (first, past the last) the kernel writes now ([`kernel_writing`]),
+/// and blocks the runtime has unmapped in a change not yet done
+/// ([`title_memory_unmapping`], [`title_memory_splitting`]). Kept outside
+/// [`GUARDS`] so file reads and unmaps of unguarded ranges never take
+/// `GUARDS.write()`, which otherwise stalls write faults and parallel refresh
+/// guards.
+///
+/// Dekker ordering with [`protect_here`] / [`protect_alias`]:
+/// - Writers push the range and update `LEFT_ALONE_COUNT` (`SeqCst`) before
+///   checking `PROTECTED.any(first, last)` (`SeqCst`).
+/// - Protectors set `PROTECTED.set(block)` (`SeqCst`) before checking
+///   `left_alone_any` / `left_alone_block` (`SeqCst`).
+/// Lock hierarchy: `GUARDS` -> `KERNEL_WRITES` / `CHANGING_RANGES` (never
+/// reversed).
+static KERNEL_WRITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static CHANGING_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static LEFT_ALONE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn push_kernel_write(first: usize, last: usize) {
+    let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    kw.push((first, last));
+    LEFT_ALONE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn pop_kernel_write(first: usize, last: usize) {
+    let mut kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = kw.iter().position(|&r| r == (first, last)) {
+        kw.swap_remove(i);
+        LEFT_ALONE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn push_changing_range(first: usize, last: usize) {
+    let mut ch = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    match ch.last_mut() {
+        Some(before) if before.1 == first => {
+            before.1 = last;
+            drop(ch);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        _ => {
+            ch.push((first, last));
+            LEFT_ALONE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+fn clear_changing_ranges() {
+    let mut ch = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = ch.len();
+    ch.clear();
+    if n != 0 {
+        LEFT_ALONE_COUNT.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn left_alone_block(block: usize) -> bool {
+    if LEFT_ALONE_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    {
+        let kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if kw.iter().any(|&(first, last)| (first..last).contains(&block)) {
+            return true;
+        }
+    }
+    let ch = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ch.iter().any(|&(first, last)| (first..last).contains(&block))
+}
+
+fn left_alone_any(from: usize, to: usize) -> bool {
+    if LEFT_ALONE_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    {
+        let kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        if kw.iter().any(|&(first, last)| first < to && from < last) {
+            return true;
+        }
+    }
+    let ch = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ch.iter().any(|&(first, last)| first < to && from < last)
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -2588,7 +2703,7 @@ impl Opened {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        left_alone_block(block)
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2641,8 +2756,6 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     absent: Blocks::new(),
     held: Blocks::new(),
     foreign: BTreeSet::new(),
-    kernel: Vec::new(),
-    changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
@@ -2883,7 +2996,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    let g = guards_shared();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -3026,11 +3139,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
     if !came.is_empty() {
-        // (Changes no block's protection: the sets of what is where.)
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
+        if guards_skip() && came.iter().all(|&(_, view)| view) {
+            let g = guards_timed_shared();
+            for &(block, _) in came {
+                g.absent.remove(block);
+            }
+        } else {
+            // (Changes no block's protection: the sets of what is where.)
+            let mut g = guards_timed();
+            for &(block, view) in came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                }
             }
         }
     }
@@ -3279,6 +3399,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    if left_alone_block(block) {
+        PROTECTED.clear(block);
+        return false;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3365,18 +3489,21 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
-    if set(from, to) {
+    if !left_alone_any(from, to) && set(from, to) {
         note(g, from, to);
         return;
     }
     let mut uncommitted_until = from;
     for block in from..to {
+        if left_alone_block(block) {
+            PROTECTED.clear(block);
+            continue;
+        }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
             note(g, block, block + 1);
             continue;
         }
-        PROTECTED.clear(block);
         if block >= uncommitted_until {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
@@ -3388,6 +3515,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
                 g.held.insert(block);
             }
         }
+        PROTECTED.clear(block);
     }
 }
 
@@ -3519,10 +3647,40 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if len != 0 {
+        push_kernel_write(first, last);
+    }
+    let needs_write = if !guards_skip() {
+        true
+    } else if len == 0 {
+        crate::census::disarm(at, len);
+        false
+    } else {
+        let g = guards_timed_shared();
+        crate::census::disarm(at, len);
+        if !light()
+            || PROTECTED.any(first, last)
+            || g.protected.range(first..last).next().is_some()
+            || g.aliased.range(first..last).next().is_some()
+        {
+            true
+        } else {
+            // Nothing protected or aliased here: clear absent/held bits under
+            // the shared lock (atomic bitsets).
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                PUBLISHED.clear(block);
+                g.absent.remove(block);
+                g.held.remove(block);
+            }
+            false
+        }
+    };
+    if needs_write {
+        let g = guards_timed();
+        open(&g, at, end);
         crate::census::disarm(at, len);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
@@ -3533,7 +3691,6 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
         }
     }
     crate::descriptor::host::remapped(at, len);
@@ -3546,11 +3703,12 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
 /// hand, or about to be, or being written by the kernel for the title).
 pub(crate) fn census_arm(f: impl FnOnce(&dyn Fn(usize) -> bool)) {
     let g = guards();
+    let kw = KERNEL_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let busy = |at: usize| {
         let block = at / BLOCK;
         PROTECTED.any(block, block + 1)
             || g.protected.contains(block)
-            || g.kernel.iter().any(|&(first, last)| (first..last).contains(&block))
+            || kw.iter().any(|&(first, last)| (first..last).contains(&block))
     };
     f(&busy);
 }
@@ -3560,10 +3718,7 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
-        }
+        pop_kernel_write(self.0, self.1);
     }
 }
 
@@ -3684,7 +3839,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
-    let mut g = guards();
+    let g = guards();
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -3696,7 +3851,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         open(&g, other, other + BLOCK);
         if CHANGING.get().0 {
             CHANGING.set((true, true));
-            g.changing.push((other / BLOCK, other / BLOCK + 1));
+            push_changing_range(other / BLOCK, other / BLOCK + 1);
         }
     }
 }
@@ -3724,7 +3879,7 @@ impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+            clear_changing_ranges();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -3915,7 +4070,33 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    if guards_skip() {
+        crate::descriptor::host::remapped(at, len);
+        crate::inplace::views_gone(at, len);
+        crate::inplace::title_memory_freeing(at, len);
+        let range = at / BLOCK..end.div_ceil(BLOCK);
+        if range.start >= range.end {
+            return;
+        }
+        let need_write = {
+            let g = guards_shared();
+            if needs_write_in(&g, range.start, range.end) {
+                true
+            } else {
+                clear_shared_metadata(&g, range.clone());
+                false
+            }
+        };
+        if !need_write {
+            return;
+        }
+        let mut g = guards();
+        clear_changed(&mut g, range);
+        open(&g, at, end);
+        return;
+    }
+    open(&mut title_memory_changed(at, len), at, end);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3925,17 +4106,45 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
+    let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    forget_views(first, last);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
-        }
+        push_changing_range(first, last);
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    if guards_skip() {
+        crate::descriptor::host::remapped(at, len);
+        crate::inplace::views_gone(at, len);
+        crate::inplace::title_memory_freeing(at, len);
+        if first >= last {
+            return;
+        }
+        let need_write = {
+            let g = guards_shared();
+            if needs_write_in(&g, first, last) {
+                true
+            } else {
+                clear_shared_metadata(&g, first..last);
+                false
+            }
+        };
+        if !need_write {
+            return;
+        }
+        let mut g = guards();
+        clear_changed(&mut g, first..last);
+        let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
+        return;
+    }
+    let g = title_memory_changed(at, len);
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -3954,8 +4163,47 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
-    let mut g = guards();
     let first = at / BLOCK;
+    if guards_skip() {
+        if len != 0 {
+            let end = at.saturating_add(len).div_ceil(BLOCK);
+            if first >= end {
+                return;
+            }
+            let g = guards_shared();
+            if !needs_write_in(&g, first, end) {
+                clear_shared_metadata(&g, first..end);
+                return;
+            }
+        } else {
+            let g = guards_shared();
+            let opened_first = {
+                let opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+                opened.keys().copied().filter(|&b| b >= first).min()
+            };
+            let noted = [
+                PROTECTED.set_in(first, usize::MAX).next(),
+                g.protected.range(first..).next(),
+                g.absent.range(first..).next(),
+                g.foreign.range(first..).next().copied(),
+                g.aliased.range(first..).next(),
+                BESIDE.set_in(first, usize::MAX).next(),
+                opened_first,
+            ];
+            let Some(noted) = noted.into_iter().flatten().min() else {
+                return;
+            };
+            let end = allocation_end(at, noted * BLOCK).div_ceil(BLOCK);
+            if noted >= end {
+                return;
+            }
+            if !needs_write_in(&g, first, end) {
+                clear_shared_metadata(&g, first..end);
+                return;
+            }
+        }
+    }
+    let mut g = guards();
     let opened_first = {
         let opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.is_empty() {
@@ -4056,6 +4304,46 @@ fn forget_opened(g: &Guards, range: std::ops::Range<usize>) {
     }
 }
 
+/// Whether `[first, last)` has any protected, aliased, or foreign block that
+/// requires the exclusive `GUARDS` lock to modify or unprotect.
+fn needs_write_in(g: &Guards, first: usize, last: usize) -> bool {
+    if first >= last {
+        return false;
+    }
+    PROTECTED.any(first, last)
+        || g.protected.range(first..last).next().is_some()
+        || g.aliased.range(first..last).next().is_some()
+        || g.foreign.range(first..last).next().is_some()
+}
+
+/// Clears per-block guard metadata backed by atomic bitsets or its own mutex
+/// (`absent`, `held`, `PUBLISHED`, `BESIDE`, `opened`), safe under `&Guards`.
+fn clear_shared_metadata(g: &Guards, range: std::ops::Range<usize>) {
+    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
+    for block in absent {
+        PUBLISHED.clear(block);
+        g.absent.remove(block);
+        g.held.remove(block);
+    }
+    for block in BESIDE.set_in(range.start, range.end) {
+        PUBLISHED.clear(block);
+        BESIDE.clear(block);
+    }
+    forget_opened(g, range);
+}
+
+fn clear_changed(g: &mut Guards, range: std::ops::Range<usize>) {
+    clear_shared_metadata(g, range.clone());
+    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+    for block in foreign {
+        g.foreign.remove(&block);
+    }
+    let aliased: Vec<usize> = g.aliased.range(range).collect();
+    for block in aliased {
+        g.aliased.remove(block);
+    }
+}
+
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
@@ -4068,26 +4356,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
-    for block in absent {
-        g.absent.remove(block);
-        if g.held.remove(block) {
-            PUBLISHED.clear(block);
-        }
-    }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
-    for block in foreign {
-        g.foreign.remove(&block);
-    }
-    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
-    for block in aliased {
-        g.aliased.remove(block);
-    }
-    for block in BESIDE.set_in(range.start, range.end) {
-        PUBLISHED.clear(block);
-        BESIDE.clear(block);
-    }
-    forget_opened(&g, range);
+    clear_changed(&mut g, range);
     g
 }
 
@@ -6582,5 +6851,83 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Concurrent `kernel_writing` and shared `guard` calls never leave a block
+    /// read-only while `KernelWrite` is held, and `LEFT_ALONE_COUNT` returns to 0.
+    #[test]
+    fn kernel_writing_races_with_shared_guard_safely() {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+        const BLOCKS: usize = 8;
+        // SAFETY: a fresh section and view of our own.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (BLOCKS * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * BLOCK)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let guarder = s.spawn(move || {
+                while !stop_ref.load(Relaxed) {
+                    let _ = guard(at, at + BLOCKS * BLOCK);
+                }
+            });
+            for round in 0..200 {
+                let target = at + (round % BLOCKS) * BLOCK;
+                let kw = kernel_writing(target, BLOCK);
+                assert!(
+                    writable(target),
+                    "round {round}: block became read-only while KernelWrite was held"
+                );
+                // Re-check after giving the guarder a chance to race.
+                std::thread::yield_now();
+                assert!(
+                    writable(target),
+                    "round {round}: concurrent guard protected block under KernelWrite"
+                );
+                drop(kw);
+            }
+            stop.store(true, Relaxed);
+            guarder.join().unwrap();
+        });
+        assert_eq!(LEFT_ALONE_COUNT.load(Relaxed), 0);
+        title_memory_unmapping(at, BLOCKS * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// `ask_once_kept` tracks `ask_once` / `ask_once_end` transitions accurately.
+    #[test]
+    fn ask_once_kept_tracks_lifecycle() {
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: a fresh write-watched allocation.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(at, 0);
+        ask_once_end();
+        assert!(!ask_once_kept());
+        ask_once(&[(at, at + BLOCK), (at + BLOCK, at + 2 * BLOCK)]);
+        assert!(ask_once_kept());
+        ask_ahead(&[(at, at + BLOCK), (at + BLOCK, at + 2 * BLOCK)]);
+        ask_ahead_done();
+        assert!(ask_once_kept());
+        ask_once_end();
+        assert!(!ask_once_kept());
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }
