@@ -54,11 +54,16 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// 1 MiB sub-block granularity (`16 * 64 KiB` pages) for O(1) clean-range skipping
+/// in [`Notes::all_below`] even when another region in the same 64 MiB shard is hot.
+const BLOCK_MAX_SHIFT: u32 = 4;
+
 impl Shard {
     const fn new() -> Shard {
         Shard {
             written: BTreeMap::new(),
             written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            block_max: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             max_written: 0,
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         }
@@ -77,6 +82,11 @@ impl Shard {
         if latest != before || before == 0 {
             self.written.insert(page, latest);
             self.written_fast.insert(page, latest);
+            let blk = page >> BLOCK_MAX_SHIFT;
+            let bm = self.block_max.entry(blk).or_insert(0);
+            if latest > *bm {
+                *bm = latest;
+            }
         }
         self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
@@ -146,6 +156,8 @@ struct Shard {
     /// O(1) mirror of `written` for small-range `all_below` checks without
     /// walking BTree nodes.
     written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
+    /// Per-1-MiB (`page >> BLOCK_MAX_SHIFT`) highest asking number in this shard.
+    block_max: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The latest asking in `written` (never lowered): a part whose latest
     /// is at or below what a caller holds has nothing newer, without a look
     /// at its pages ([`Notes::all_below`]). (maren-halv/VIctory-Fast `79a92c7`.)
@@ -220,12 +232,38 @@ impl Notes {
                 if s.max_written <= floor {
                     return true;
                 }
+                let first_blk = from >> BLOCK_MAX_SHIFT;
+                let last_blk = (to - 1) >> BLOCK_MAX_SHIFT;
                 if to - from <= 16 {
+                    // Check 1–2 1 MiB sub-block high-water marks before probing individual pages.
+                    let mut any_hot = false;
+                    for blk in first_blk..=last_blk {
+                        if s.block_max.get(&blk).is_some_and(|&w| w > floor) {
+                            any_hot = true;
+                            break;
+                        }
+                    }
+                    if !any_hot {
+                        return true;
+                    }
                     for p in from..to {
                         if let Some(&w) = s.written_fast.get(&p)
                             && w > floor
                             && !each(p, w)
                         {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if last_blk - first_blk < 32 {
+                    for blk in first_blk..=last_blk {
+                        if !s.block_max.get(&blk).is_some_and(|&w| w > floor) {
+                            continue;
+                        }
+                        let b_from = from.max(blk << BLOCK_MAX_SHIFT);
+                        let b_to = to.min((blk + 1) << BLOCK_MAX_SHIFT);
+                        if !s.written.range(b_from..b_to).all(|(&p, &w)| w <= floor || each(p, w)) {
                             return false;
                         }
                     }
@@ -799,8 +837,17 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
+/// range). Overridable via `VICTORY_ASK_GAP_KB` (default 8192 KiB).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_ASK_GAP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |kb| (kb.min(64 << 10) << 10) / PAGE)
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -1307,6 +1354,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
     let mut tasks: Vec<Task> = Vec::new();
     let mut singles: Vec<(usize, usize)> = Vec::new();
     let by_res = ask_reservation();
+    let gap = ahead_gap();
     let mut reservation: Option<(usize, usize, bool)> = None;
     let mut i = 0;
     while i < pieces.len() {
@@ -1329,7 +1377,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
         };
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
             && (!by_res || (last <= limit && pieces[k].1 <= limit))
         {
