@@ -4027,9 +4027,7 @@ impl State {
             // the shader names.)
             if let Some(title) = title_first {
                 if n <= 64 {
-                    for k in 0..n {
-                        host.slot_tabled(title + k);
-                    }
+                    host.slot_tabled_range(title, n);
                 } else {
                     for &(k, _) in &group.by_descriptor {
                         if k < n {

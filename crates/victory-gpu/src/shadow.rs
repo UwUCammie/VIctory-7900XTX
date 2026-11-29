@@ -1629,9 +1629,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS` overrides
+/// the default `available_parallelism / 4` clamped to `2..=6`).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1646,6 +1654,7 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                IN_WIDE_EACH.set(true);
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -1721,28 +1730,97 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// True while this thread is already executing inside a [`wide_each`]
+    /// parallel section, so nested calls run inline instead of starving the
+    /// fixed-size worker pool.
+    static IN_WIDE_EACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    if n == 0 {
+        return;
+    }
+    if n == 1 || IN_WIDE_EACH.get() {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
+    if threads <= 1 {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
+    struct EachState<F> {
+        next: std::sync::atomic::AtomicUsize,
+        remaining: std::sync::atomic::AtomicUsize,
+        done_lock: Mutex<()>,
+        done: std::sync::Condvar,
+        work: F,
+    }
+    struct WideGuard;
+    impl Drop for WideGuard {
+        fn drop(&mut self) {
+            IN_WIDE_EACH.set(false);
+        }
+    }
+    let worker_count = threads - 1;
+    let state = Arc::new(EachState {
+        next: std::sync::atomic::AtomicUsize::new(0),
+        remaining: std::sync::atomic::AtomicUsize::new(worker_count),
+        done_lock: Mutex::new(()),
+        done: std::sync::Condvar::new(),
+        work,
+    });
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..worker_count {
+            let state = state.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let i = state.next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
-                    work(i);
+                    (state.work)(i);
                 }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+                if state.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = state.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.done.notify_one();
+                }
+            }));
+        }
+    }
+    workers.more.notify_all();
+    {
+        IN_WIDE_EACH.set(true);
+        let _guard = WideGuard;
+        loop {
+            let i = state.next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            (state.work)(i);
+        }
+    }
+    if state.remaining.load(Ordering::Acquire) > 0 {
+        spin(|| state.remaining.load(Ordering::Acquire) == 0);
+        if state.remaining.load(Ordering::Acquire) > 0 {
+            let mut g = state.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while state.remaining.load(Ordering::Acquire) > 0 {
+                g = state.done.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].

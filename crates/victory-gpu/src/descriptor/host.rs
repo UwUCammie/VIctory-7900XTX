@@ -1776,7 +1776,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            strides_nonzero: Slots::new(if sampler { 0 } else { count as usize }),
+            strides_nonzero: Slots::new(if sampler { 0 } else { (count + extra) as usize }),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
@@ -2050,26 +2050,27 @@ impl HostHeap {
     /// whether a typed view in a table is of an integer format
     /// (`victory_shader::emit::VIEW_INTEGER`).
     pub(crate) fn dynamic_word(&self, index: u32, view: Option<&View>) {
-        if let Some((_, _, data)) = &self.strides
-            && index >= self.count
-            && index < victory_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let word = view.and_then(view_stride).unwrap_or(0) | view.map_or(0, view_kind);
-            // SAFETY: inside the mapping; the slot is this caller's until
-            // its flight has landed.
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
-        }
+        let word = view.and_then(view_stride).unwrap_or(0) | view.map_or(0, view_kind);
+        self.dynamic_word_raw(index, word);
     }
 
-    /// Writes a precomputed stride/kind word for dynamic slot `index`.
+    /// Writes a precomputed stride/kind word for dynamic slot `index`, skipping
+    /// redundant PCIe WC volatile writes when the slot already holds zero.
+    #[inline]
     pub(crate) fn dynamic_word_raw(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index >= self.count
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; the slot is this caller's until
-            // its flight has landed.
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            if word != 0 {
+                self.strides_nonzero.put(index);
+                // SAFETY: inside the mapping; the slot is this caller's until
+                // its flight has landed.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            } else if self.strides_nonzero.remove(index) {
+                // SAFETY: slot previously held a non-zero word; zero it.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+            }
         }
     }
 
@@ -2874,6 +2875,24 @@ impl HostHeap {
         self.tabled_in(index, false, crate::frame::current());
     }
 
+    /// Marks contiguous title slots `first..first + n` as tabled in the current
+    /// frame with a single frame load and slice pass.
+    pub(crate) fn slot_tabled_range(&self, first: u32, n: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = first as usize;
+        let end = start.saturating_add(n as usize).min(self.tabled.len());
+        if start >= end {
+            return;
+        }
+        let now = (crate::frame::current() as u32).wrapping_add(1) & !TABLED_READ;
+        for stamp in &self.tabled[start..end] {
+            let old = stamp.load(Relaxed);
+            if old & !TABLED_READ != now {
+                stamp.store(now, Relaxed);
+            }
+        }
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         self.buffers.all(u64::MAX)
@@ -3141,8 +3160,16 @@ impl HostHeap {
             } else {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.entries.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                // (A constant buffer's bytes are copied for each draw; a texture
+                // still waiting for its host copy gets a neutral stand-in and
+                // must not be cached across recordings.)
+                let waiting_tex = match &view {
+                    View::Shader(r, _) | View::Unordered(r, _, _) => {
+                        crate::resource::host_waits(*r as crate::object::This)
+                    }
+                    _ => false,
+                };
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || waiting_tex {
                     return None;
                 }
                 let twin = twinned(&view);
@@ -7078,7 +7105,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 32768;
+    const SLOTS: u32 = 8192;
 
     fn new() -> Option<ListViews> {
         let host = host()?;

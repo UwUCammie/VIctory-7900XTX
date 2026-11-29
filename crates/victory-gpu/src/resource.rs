@@ -1868,7 +1868,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         *made = Some((host, twin));
         r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
-        TEXTURE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);

@@ -9094,11 +9094,14 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // many: then beside the others. Small batches (<= 32 spans with no
+        // textures) are also filtered inline so we avoid waking worker threads
+        // when every span is unchanged.
         const FEW: usize = 256;
         let mut spans = spans;
+        let small_inline = due.is_empty() && spans.len() <= 32;
         // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        let many = !small_inline && (spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
@@ -9106,6 +9109,13 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        }
+        if due.is_empty() && spans.is_empty() {
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
         }
         let ahead = spans.len() > 1 && !crate::watch::ask_once_kept();
         if ahead {
