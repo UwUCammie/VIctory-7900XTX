@@ -14,6 +14,7 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -92,9 +93,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Positive worker count (defaults to every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<NonZeroUsize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
@@ -110,9 +111,9 @@ enum Command {
     /// In diagnostics builds, VICTORY_LOG=debug shows skipped paths.
     Shaders {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
+        /// Positive worker count (defaults to every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<NonZeroUsize>,
         /// Also write every shader that does not translate to this file,
         /// one line each: hash, where it was found, why.
         #[arg(long)]
@@ -222,12 +223,13 @@ fn main() -> Result<()> {
                 std::env::var("VICTORY_HOST_MAX_WAVE").ok().as_deref(),
                 |message| eprintln!("{message}"),
             );
+            let jobs = jobs.map(NonZeroUsize::get);
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs, wave);
             }
             translate::run(paths, validate, pipelines, list, jobs, wave)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs.map(NonZeroUsize::get), list),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         Command::Run {
@@ -291,4 +293,73 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod shader_job_tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    const SHADER_COMMANDS: &[&[&str]] = &[
+        &["translate", "synthetic-input"],
+        &["translate", "synthetic-input", "--warm", "synthetic-hashes"],
+        &["shaders", "synthetic-input"],
+    ];
+
+    fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
+        let cli = Cli::try_parse_from(
+            std::iter::once("victory")
+                .chain(args.iter().copied())
+                .chain(job_args.iter().copied()),
+        )?;
+        match cli.command {
+            Command::Translate { jobs, .. } | Command::Shaders { jobs, .. } => {
+                Ok(jobs.map(usize::from))
+            }
+            _ => unreachable!("expected a shader command"),
+        }
+    }
+
+    #[test]
+    fn shader_jobs_reject_zero() {
+        let mut accepted = Vec::new();
+        for args in SHADER_COMMANDS {
+            match parse_shader_jobs(args, &["--jobs", "0"]) {
+                Ok(jobs) => accepted.push((args, jobs)),
+                Err(error) => {
+                    assert_eq!(error.exit_code(), 2, "{args:?}: {error}");
+                    assert!(error.to_string().contains("--jobs"), "{error}");
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted --jobs 0: {accepted:?}");
+    }
+
+    #[test]
+    fn shader_jobs_reject_negative_and_overflow() {
+        let overflow = format!("{}0", usize::MAX);
+        for args in SHADER_COMMANDS {
+            for job_args in [&["--jobs=-1"][..], &["--jobs", &overflow]] {
+                let error = parse_shader_jobs(args, job_args).expect_err("invalid worker count");
+                assert_eq!(error.exit_code(), 2, "{args:?} {job_args:?}: {error}");
+                assert!(error.to_string().contains("--jobs"), "{error}");
+            }
+            assert!(parse_shader_jobs(args, &["--jobs", "-1"]).is_err());
+        }
+    }
+
+    #[test]
+    fn shader_jobs_preserve_positive_values_and_defaults() {
+        let maximum = usize::MAX.to_string();
+        for args in SHADER_COMMANDS {
+            assert_eq!(parse_shader_jobs(args, &[]).unwrap(), None, "{args:?}");
+            for (value, expected) in [("1", 1), ("4", 4), (maximum.as_str(), usize::MAX)] {
+                assert_eq!(
+                    parse_shader_jobs(args, &["--jobs", value]).unwrap(),
+                    Some(expected),
+                    "{args:?}"
+                );
+            }
+        }
+    }
 }
