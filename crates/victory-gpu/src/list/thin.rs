@@ -355,13 +355,33 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Diagnostics: how many of the translating threads take work while
+/// `VICTORY_AB` has `VICTORY_THIN_FEWER` on (`VICTORY_THIN_FEWER_THREADS`,
+/// 6): two numbers of threads by turns in one run. The others sleep.
+#[cfg(feature = "diagnostics")]
+fn fewer() -> Option<usize> {
+    crate::ab::pick("VICTORY_THIN_FEWER")?.then(|| {
+        static MOST: OnceLock<usize> = OnceLock::new();
+        *MOST.get_or_init(|| std::env::var("VICTORY_THIN_FEWER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6).max(1))
+    })
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            let mut apart = false;
             loop {
+                crate::cores::place_list_thread(&mut apart);
+                #[cfg(feature = "diagnostics")]
+                if fewer().is_some_and(|most| i >= most) {
+                    // (Not on the condition: a wake-up meant for a thread
+                    // that takes work must not end here.)
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                }
                 let recording = {
                     let mut work = held(&READY);
                     loop {

@@ -275,9 +275,147 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// The core complexes of group 0: the processors that share each
+/// last-level cache (a bit each) and the cache's bytes, lowest processors
+/// first.
+fn complexes() -> Vec<(u64, u32)> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut caches: Vec<(u64, u32)> = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()) };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Relationship == RelationCache {
+            // SAFETY: a cache record (asked for), with at least its first group mask.
+            let cache = unsafe { &info.Anonymous.Cache };
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if cache.Level == 3 && mask.Group == 0 && mask.Mask != 0 {
+                caches.push((mask.Mask as u64, cache.CacheSize));
+            }
+        }
+        at += info.Size as usize;
+    }
+    caches.sort_unstable();
+    caches.dedup();
+    caches
+}
+
+/// The processors the threads that translate list calls keep to: those of
+/// the last of `complexes` ([`complexes`]), if there are two or more that
+/// share no processor and it has four or more; with caches of different
+/// sizes (one complex with the stacked cache) only if `any`.
+fn complex_for_lists(complexes: &[(u64, u32)], any: bool) -> Option<u64> {
+    let &(last, size) = complexes.last()?;
+    let apart = complexes.iter().enumerate().all(|(i, a)| complexes[..i].iter().all(|b| a.0 & b.0 == 0));
+    let alike = complexes.iter().all(|c| c.1 == size);
+    (complexes.len() >= 2 && apart && last.count_ones() >= 4 && (alike || any)).then_some(last)
+}
+
+/// Whether the threads that translate list calls (`crate::list::thin`) keep
+/// to one core complex, the last, on a processor with two or more
+/// (`VICTORY_LISTS_COMPLEX`; `=0`: anywhere, as before; A/B-able). On under
+/// Wine where the complexes' caches are alike (Ryzen 9 7900X, 7950X, 9900X,
+/// 9950X); on Windows, and where one complex has the stacked cache, only
+/// where it is set to 1: neither was measured.
+///
+/// A Ryzen 9 9900X has two complexes of six cores, each with a last-level
+/// cache of its own, and every core of the same class and cache: nothing
+/// was asked for ([`fast_sets`]), and Linux ran the eight translating
+/// threads, busy two thirds of the time each, on either complex among the
+/// title's threads and the one that submits. Kept to the second complex
+/// (the title's threads and our others still anywhere), the frame in town
+/// was 26.9 ms where it was 29.1, by turns in one run and set from outside
+/// with `taskset` (run 322: -2.0 ms a frame at the same draws, standard
+/// error 0.3); our other threads kept to the first complex besides: no
+/// change (-0.15 ms).
+///
+/// An affinity mask and not a selection of processor sets
+/// ([`keep_on_fast_cores`]): that is what Wine hands on to Linux.
+fn lists_apart() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::toggled!("VICTORY_LISTS_COMPLEX") && (crate::pipeline::on_wine() || *ASKED.get_or_init(lists_asked))
+}
+
+/// `VICTORY_LISTS_COMPLEX=1`.
+fn lists_asked() -> bool {
+    std::env::var_os("VICTORY_LISTS_COMPLEX").is_some_and(|v| v == "1")
+}
+
+/// A thread that translates list calls says so before each piece of work:
+/// it is kept to its complex, or let anywhere again, as [`lists_apart`]
+/// says now. `apart`: what this thread was last told (false at first).
+pub(crate) fn place_list_thread(apart: &mut bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask};
+    let want = lists_apart();
+    if want == *apart {
+        return;
+    }
+    *apart = want;
+    /// The complex's processors and the process's, if there is such a complex.
+    static MASKS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    let masks = MASKS.get_or_init(|| {
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: our own process; the call writes the two masks.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+            return None;
+        }
+        let found = complexes();
+        let complex = complex_for_lists(&found, lists_asked()).map(|c| c as usize & process).filter(|c| *c != 0 && *c != process);
+        tracing::info!(
+            complexes = ?found.iter().map(|c| format!("{:#x} {} MiB", c.0, c.1 >> 20)).collect::<Vec<_>>(),
+            kept_to = ?complex.map(|c| format!("{c:#x}")),
+            "the threads that translate list calls keep to one core complex where there are several (VICTORY_LISTS_COMPLEX=0: anywhere)"
+        );
+        complex.map(|c| (c, process))
+    });
+    if let &Some((complex, process)) = masks {
+        // SAFETY: the calling thread, and processors of the process's.
+        if unsafe { SetThreadAffinityMask(GetCurrentThread(), if want { complex } else { process }) } == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "a translating thread could not be kept to its core complex")
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_translating_threads_complex_is_the_last_of_several_alike() {
+        const MB: u32 = 1 << 20;
+        // Ryzen 9 9900X as Linux numbers it: cores 0-5 and 6-11, their second threads 12-17 and 18-23.
+        let x9900 = [(0x03_f03f, 32 * MB), (0xfc_0fc0, 32 * MB)];
+        assert_eq!(complex_for_lists(&x9900, false), Some(0xfc_0fc0));
+        // One complex: nothing.
+        assert_eq!(complex_for_lists(&[(0xffff, 96 * MB)], true), None);
+        assert_eq!(complex_for_lists(&[], true), None);
+        // One complex with the stacked cache: only if asked for.
+        let x3d = [(0xffff, 96 * MB), (0xffff_0000, 32 * MB)];
+        assert_eq!(complex_for_lists(&x3d, false), None);
+        assert_eq!(complex_for_lists(&x3d, true), Some(0xffff_0000));
+        // A last complex of two processors, or caches that share processors: nothing.
+        assert_eq!(complex_for_lists(&[(0xff, 32 * MB), (0x300, 32 * MB)], true), None);
+        assert_eq!(complex_for_lists(&[(0xff, 32 * MB), (0xff0, 32 * MB)], true), None);
+        // What this machine has is read without a fault, and the thread is told once.
+        let found = complexes();
+        assert!(found.iter().all(|c| c.0 != 0));
+        let mut apart = false;
+        std::thread::spawn(move || place_list_thread(&mut apart)).join().unwrap();
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

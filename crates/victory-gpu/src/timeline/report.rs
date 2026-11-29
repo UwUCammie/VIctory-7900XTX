@@ -258,6 +258,29 @@ pub(super) struct Trace {
     /// The submissions, by the fence's value.
     pub(super) runs: Vec<Run>,
     pub(super) frames: Vec<(u64, u32)>,
+    /// Ticks the card's times were moved back by ([`card_ahead`]).
+    pub(super) card_ahead: u64,
+}
+
+/// By how many ticks the card's times are ahead of the PC's: no submission
+/// can end on the card after a wait for its fence has ended, so where it
+/// does, by that much; of all the submissions waited for, the ninth tenth
+/// (a wait in a card wait's scope may be for something else and end early).
+/// `ended`: per submission, when it ended by the card's clock and when the
+/// first wait for its fence did.
+///
+/// Under Proton's Wine with RADV the two clocks of `GetClockCalibration`
+/// lay 2.9 ms apart (run 320: of 370 submissions waited for, every one
+/// "ended" 1.7 to 2.9 ms after its wait, nine in ten 2.87 to 2.90), and each
+/// submission that found the card idle read as begun 3.0 ms after its
+/// sending.
+fn card_ahead(mut ended: Vec<(u64, u64)>) -> u64 {
+    if ended.len() < 8 {
+        return 0;
+    }
+    ended.sort_by_key(|&(card, wait)| card.saturating_sub(wait));
+    let (card, wait) = ended[ended.len() * 9 / 10];
+    card.saturating_sub(wait)
 }
 
 impl Trace {
@@ -271,6 +294,7 @@ impl Trace {
             wakes: HashMap::new(),
             runs: Vec::new(),
             frames: Vec::new(),
+            card_ahead: 0,
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
@@ -302,6 +326,16 @@ impl Trace {
             waits.sort_by_key(|w| w.t1);
         }
         trace.runs.sort_by_key(|r| r.fence);
+        // The card's clock set by the waits for its fences.
+        let mut first: HashMap<u64, u64> = HashMap::new();
+        for w in trace.waits.values().flatten().filter(|w| w.fence != 0 && w.fence != COPY_QUEUE) {
+            first.entry(w.fence).and_modify(|t| *t = (*t).min(w.t1)).or_insert(w.t1);
+        }
+        let ended = trace.runs.iter().filter(|r| r.on != (0, 0)).filter_map(|r| Some((r.on.1, *first.get(&r.fence)?))).collect();
+        trace.card_ahead = card_ahead(ended);
+        for r in trace.runs.iter_mut().filter(|r| r.on != (0, 0)) {
+            r.on = (r.on.0.saturating_sub(trace.card_ahead).max(1), r.on.1.saturating_sub(trace.card_ahead).max(1));
+        }
         trace.events = events;
         trace
     }
@@ -537,6 +571,13 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     }
 
     // The card.
+    if trace.card_ahead != 0 {
+        let _ = writeln!(
+            text,
+            "\nthe card's times are moved back by {:.2} ms: by that much its submissions ended after the waits for their fences did",
+            ms(trace.card_ahead)
+        );
+    }
     let runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 > start && r.on.0 < stop).collect();
     let (mut busy, mut reach) = (0, start);
     let mut idle: BTreeMap<String, u64> = BTreeMap::new();
@@ -859,6 +900,33 @@ mod tests {
         );
         // End to end: no part of the frame is missing or counted twice.
         assert!(chain.windows(2).all(|p| p[0].from == p[1].to));
+    }
+
+    /// A card whose clock is ahead "ends" its submissions after the waits
+    /// for them: its times are moved back by what nine in ten are late by.
+    #[test]
+    fn the_cards_clock_is_set_by_the_waits_for_its_fences() {
+        // Too few to tell.
+        assert_eq!(card_ahead(vec![(1300, 1000); 7]), 0);
+        // Never late: left as it is.
+        assert_eq!(card_ahead((0..20).map(|n| (1000 + n, 1010 + n)).collect()), 0);
+        // 290 ahead, the waits ending 0 to 9 after the card; one wait that
+        // was for something else and ended long before.
+        let mut ended: Vec<(u64, u64)> = (0..19).map(|n| (5000 + 100 * n + 290, 5000 + 100 * n + n % 10)).collect();
+        ended.push((9000, 2000));
+        assert_eq!(card_ahead(ended), 290);
+        let mut events = vec![event(Kind::Frame, "present", 1, (1000, 1000), 0, 0)];
+        let mut stamps = Vec::new();
+        for n in 0..10u64 {
+            let at = 2000 + 100 * n;
+            events.push(event(Kind::Sent, "ExecuteCommandLists", 3, (at, at + 5), 20 + n, n + 1));
+            events.push(event(Kind::Wait, "WaitForSingleObject", 2, (at + 6, at + 60), 99, 20 + n));
+            // On the card from 10 to 50 after its sending, read 300 late.
+            stamps.push((at + 310, at + 350));
+        }
+        let trace = Trace::new(events, &stamps);
+        assert_eq!(trace.card_ahead, 290);
+        assert_eq!(trace.runs[0].on, (2020, 2060));
     }
 
     /// A wait nobody was seen to end (a timer) is a cause of its own, and

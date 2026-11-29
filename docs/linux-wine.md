@@ -1552,6 +1552,88 @@ run 316, same walk and build): 30.3 ms a frame against 29.7 (run 315). The card 
 (busy 78 % against 86, 138 W against about 160), and the frame does not come sooner: the
 pace is the processors' now. It stays `native`.
 
+(The table's "sent, the card not started yet" was the timeline's own clock: the next
+section.)
+
+### The translating threads on a core complex of their own (`VICTORY_LISTS_COMPLEX`, runs 320-325, 2026-11-29)
+
+All in town with run 290's line, Gapfels' save and the scripted walk, read from 150 s;
+switches by turns of 10 s in one run (`VICTORY_AB`). The frame follows the scene's draws
+(run 321: 13.8 ms and 2.4 ms more per 1,000 draws a frame, over 5,400 to 8,500), so each
+switch is read off a fit of the phases' medians on the draws and the switches
+(`ab-fit.py`, Tools; the standard error after the ±), and off the pairs of neighbouring
+phases that differ by it alone.
+
+**What was measured first** (run 320: a profile every 5 ms from 150 to 195 s, then
+timelines of 6 frames at 205, 235 and 265 s; 31.3 ms a frame, the card's graphics engine
+at work 78 % of the time):
+
+- The hand-over to the card costs nothing. Every submission that found the card idle read
+  as begun 3.0 ms after its sending (3.00 to 3.03 in all three timelines), and all 370
+  submissions waited for "ended" on the card 1.7 to 2.9 ms after the wait for their fence
+  had ended (nine in ten 2.87 to 2.90): the two clocks `GetClockCalibration` hands out lie
+  2.9 ms apart here (vkd3d-proton 3.2.0, RADV). So "sent, the card not started yet" in
+  run 313's table was the clock, and belongs to "the card running". The timeline now sets
+  the card's clock by the waits for its fences and says by how much (`card_ahead` in
+  `crates/victory-gpu/src/timeline/report.rs`). A submission sent behind another begins
+  32 microseconds after it (the median), and some 18 are sent a frame.
+- The submitting thread is at work or held up in its work for 91 to 100 % of a frame
+  (1.2, 2.1 and 0 ms a frame waiting for a submission to prepare). The largest of what
+  holds it up, in all three timelines: 3.5 to 4.1 ms a frame for the guards' lock taken
+  alone in copies' refreshes (some 25 waits a frame of 150 microseconds), let go to it by
+  its own six helpers doing the same and by the title's faults. Once in a while 15 ms for
+  flights to land before a fill of upload memory reads what their shaders write (0.05
+  such waits a frame, 0.7 ms a frame).
+- The translating threads' profile is flat: 27 % of their samples waiting for work, 48 %
+  in our code with no function over 4.2 % (a draw's table descriptors made in its heap
+  slots: `make_listed`, `keep_ref`, `State::bind`, `lookup_reaching`, `view_at`), 5 % in
+  vkd3d-proton, 4 % in Wine's Vulkan thunks, 3 % reading the clock for the diagnostics'
+  counters. Nothing there to take out in one piece.
+
+**Measured, and nothing** (left as they were):
+
+- The guards' lock shared, and the journal in parts (`VICTORY_PORT_GUARD`,
+  `VICTORY_PORT_JOURNAL`: renderer patches 6 and 7, measured before in the prison only,
+  where the card was the wall). Run 321, 480 s, 8 or 9 phases of each of the four:
+  -0.35 ± 0.38 ms and -0.31 ± 0.38 ms a frame. Off, as before.
+- Our other threads (the submitting one, its helpers, the relay, the landing threads,
+  vkd3d-proton's queues) kept to the first complex: -0.15 ± 0.31 ms (run 322), and with
+  the translating threads on the second -0.18 ± 0.37 (run 325). The title's own threads
+  kept to the first: -0.26 ± 0.37 (run 325). Set from outside (`ccd-turns.sh`, Tools).
+- Six translating threads for eight (`VICTORY_AB`'s `VICTORY_THIN_FEWER`, diagnostics:
+  the others sleep): +1.6 ± 0.35 ms a frame (run 323). Twelve for eight, all on the second
+  complex (`VICTORY_THIN_THREADS=12 VICTORY_THIN_FEWER_THREADS=8`): +1.1 ± 0.35 (run 324;
+  19 pairs: +0.9). Eight stay.
+
+**What gains: the eight translating threads on the second core complex.** A Ryzen 9
+9900X has two complexes of six cores, each with its own 32 MiB last-level cache. Every core
+is of the same class and cache, so `VICTORY_FAST_CORES` asked for nothing, and Linux ran
+the translating threads (each busy two thirds of the time) on either complex, among the
+title's threads and the submitting one. Now each keeps to the last complex
+(`place_list_thread` in `crates/victory-gpu/src/cores.rs`: an affinity mask, which Wine
+hands on to Linux; the complexes are the last-level caches Windows' own call reports, here
+`0x3f03f` and `0xfc0fc0`). Every other thread runs where it did.
+
+| Run | How | With, against without | The fit | Neighbouring pairs |
+|---|---|---|---|---|
+| 322 | from outside, `taskset` | 26.9 against 29.1 ms (35.4 against 33.2 a second) | -1.96 ± 0.31 ms | -1.88 ± 0.42 (15) |
+| 323 | `VICTORY_LISTS_COMPLEX` | 26.8 against 28.6 ms (36.6 against 33.6 a second) | -2.97 ± 0.35 ms | -2.85 ± 0.50 (15) |
+
+(Medians of the phases' medians, 8 or 9 phases a side; frames a second from the phases'
+mean frame.) Whole runs with it: 28.8 and 28.6 ms a frame (runs 324 and 325; runs 315,
+320 and 321 without: 29.7, 31.3, 30.6), the card's graphics engine busier for it. The
+picture is whole (`cap-run323-lists-complex-six`, `cap-run325-ccd-others` beside run
+315's). No submission refused, no device lost and no amdgpu timeout in runs 320 to 325.
+
+On under Wine where the complexes' caches are alike (Ryzen 9 7900X, 7950X, 9900X, 9950X);
+`VICTORY_LISTS_COMPLEX=0`: anywhere, as before (switchable in a run with `VICTORY_AB`). On
+Windows, and where one complex has the stacked cache (the X3D ones with two complexes),
+only where it is set to 1: neither was measured. One complex, or none reported: nothing
+changes.
+
+Not looked at: why (the threads' own caches, or the title's threads left without them on
+their cores); ten threads; a 16-core processor.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
@@ -1571,9 +1653,18 @@ In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Py
   layer's own: switches on and off by turns in one run, diagnostics builds), its phases by
   what was on. `turns-stats.py <log> [from] [card log]`: the same for
   `VICTORY_CARD_AWAKE=turns`.
+- `ab-fit.py <log> [from]`: the same run's phases fitted on the draws a frame and the
+  switches (the frame follows the scene's draws, which change from phase to phase): each
+  switch's milliseconds with their standard error, and the pairs of neighbouring phases
+  that differ by one switch.
 - `pin-turns.sh <log>` (as `SIDE=pin-turns.sh` of a batch line with
   `VICTORY_AB=10,VICTORY_NOTHING`): in every other phase the submitting thread has one core
   to itself, set from outside with `taskset`.
+- `ccd-turns.sh <log>` (as `SIDE=ccd-turns.sh` with
+  `VICTORY_AB=10,VICTORY_NOTHING,VICTORY_NOTHING2`), on a processor with two core
+  complexes: by turns the translating threads on the second and our other threads on the
+  first; with `CCD_MODE=others` in the environment the title's threads and our others on
+  the first, the translating ones left to the layer.
 - `card-log.sh <file> [seconds]`: the card's watts, clock, busy count, memory in use and
   temperature every second.
 - `warm-set.sh [KEY=VALUE ...]`: every shader translated into the cache with those settings
