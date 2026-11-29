@@ -39,6 +39,9 @@
 #                                     scene at 1920x1080 (the fork's pull request 28): at the
 #                                     title's single plane it kept its 4K pixel size, hints and
 #                                     subtitles twice too large. Frame the same (runs 216-219).
+#   VICTORY_SKIP_BINK=intro           the startup logos and intro movies are skipped (UwUCammie,
+#                                     pull request 40); movies in the world, and menus, play.
+#                                     VICTORY_SKIP_BINK=0 on the command line: they play again
 #   VICTORY_ASK_ONE_WAVE=1            a submission's write-watch askings in one parallel wave
 #   VICTORY_SWEEP_ASYNC=1             the periodic sweep on a thread of its own (zocram4cc 4d590bd
 #                                     and afc5840): neutral in town here (run 281), kept on
@@ -96,5 +99,5 @@ exec "$here/play.sh" --start "${options[@]}" "$exe" \
     VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CBV=1 \
     VICTORY_FRAME_INTERVAL_MS=16.667 VICTORY_FRAME_INTERVAL_DRAWS=500 VICTORY_CARD_BUFFERS_MIN_KB=64 \
     VICTORY_JOIN_PARTS_DRAWS=500 VICTORY_WC_NO_BACK=1 VICTORY_CARD_TOUCHED=1 VICTORY_UI_PLANE_720=1 VICTORY_WINDOWS_BAR_MB=4096 VICTORY_AMBIENT_SPECULAR=1 VICTORY_AMBIENT_ONCE=1 \
-    VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_NAN_SCRUB=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 \
+    VICTORY_ASK_ONE_WAVE=1 VICTORY_SWEEP_ASYNC=1 VICTORY_NAN_SCRUB=1 VICTORY_AMBIENT_SPECULAR_BOUND=1 VICTORY_SKIP_BINK=intro \
     "${fsr[@]}" "${settings[@]}"
