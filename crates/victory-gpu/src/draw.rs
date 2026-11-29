@@ -540,6 +540,32 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// Whether redundant host state binds (render targets, vertex/index buffers,
+/// root views/tables, root 32-bit constants) are skipped on the same host list
+/// (`VICTORY_BIND_CACHE=0` sets them every time; on by default).
+fn bind_cache() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
+}
+
+/// Cached root 32-bit constant block for one root parameter on a host list.
+#[derive(Clone, Copy)]
+struct HostConstants {
+    param: u32,
+    len: u32,
+    values: [u32; 64],
+}
+
+impl Default for HostConstants {
+    fn default() -> Self {
+        Self {
+            param: u32::MAX,
+            len: 0,
+            values: [0; 64],
+        }
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -592,6 +618,17 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// Root views/tables last bound per domain: `(tag, value)`.
+    /// Tag: 0=unset, 1=CBV, 2=SRV, 3=UAV, 4=Table.
+    host_root_views: [[(u8, u64); 32]; 2],
+    /// Root 32-bit constant blocks last bound per domain.
+    host_constants: [[HostConstants; 4]; 2],
+    /// Vertex/index buffer binding cache on the host list (cleared on state/epoch changes).
+    host_vb_mask: u32,
+    host_vb_valid: bool,
+    host_vb_epoch: u64,
+    host_ib_valid: bool,
+    host_ib_epoch: u64,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -1220,9 +1257,128 @@ impl State {
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.clear_all_host_roots();
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
+    }
+
+    #[inline]
+    fn clear_host_roots(&mut self, domain: usize) {
+        self.host_roots[domain] = 0;
+        self.host_root_views[domain] = [(0, 0); 32];
+        self.host_constants[domain] = [HostConstants::default(); 4];
+    }
+
+    #[inline]
+    fn clear_all_host_roots(&mut self) {
+        self.clear_host_roots(0);
+        self.clear_host_roots(1);
+    }
+
+    #[inline]
+    fn set_root_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        let d = usize::from(compute);
+        if values.len() <= 64 && bind_cache() {
+            let slots = &mut self.host_constants[d];
+            if let Some(entry) = slots.iter_mut().find(|e| e.param == param) {
+                if entry.len as usize == values.len() && &entry.values[..values.len()] == values {
+                    return;
+                }
+                entry.len = values.len() as u32;
+                entry.values[..values.len()].copy_from_slice(values);
+            } else {
+                let slot = slots
+                    .iter()
+                    .position(|e| e.param == u32::MAX)
+                    .unwrap_or((param as usize) & 3);
+                slots[slot].param = param;
+                slots[slot].len = values.len() as u32;
+                slots[slot].values[..values.len()].copy_from_slice(values);
+            }
+        }
+        // SAFETY: an open list; `values` covers the parameter.
+        unsafe {
+            if compute {
+                list.list
+                    .SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+            } else {
+                list.list
+                    .SetGraphicsRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+            }
+        }
+    }
+
+    #[inline]
+    fn root_view_cached(&mut self, compute: bool, param: u32, tag: u8, val: u64) -> bool {
+        if !bind_cache() || param >= 32 {
+            return false;
+        }
+        let slot = &mut self.host_root_views[usize::from(compute)][param as usize];
+        if *slot == (tag, val) {
+            return true;
+        }
+        *slot = (tag, val);
+        false
+    }
+
+    #[inline]
+    fn set_root_cbv(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64) {
+        if self.root_view_cached(compute, param, 1, gpu) {
+            return;
+        }
+        // SAFETY: an open list; the address is in live memory.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootConstantBufferView(param, gpu);
+            } else {
+                list.list.SetGraphicsRootConstantBufferView(param, gpu);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_root_srv(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64) {
+        if self.root_view_cached(compute, param, 2, gpu) {
+            return;
+        }
+        // SAFETY: an open list; the address is in live memory.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootShaderResourceView(param, gpu);
+            } else {
+                list.list.SetGraphicsRootShaderResourceView(param, gpu);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_root_uav(&mut self, list: &HostList, compute: bool, param: u32, gpu: u64) {
+        if self.root_view_cached(compute, param, 3, gpu) {
+            return;
+        }
+        // SAFETY: an open list; the address is in a live buffer.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootUnorderedAccessView(param, gpu);
+            } else {
+                list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+            }
+        }
+    }
+
+    #[inline]
+    fn set_root_table(&mut self, list: &HostList, compute: bool, param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE) {
+        if self.root_view_cached(compute, param, 4, handle.ptr) {
+            return;
+        }
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1267,6 +1423,7 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.host_vb_valid = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
@@ -1275,12 +1432,14 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        self.host_vb_valid = false;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        self.host_ib_valid = false;
         self.index = view.copied().unwrap_or_default();
     }
 
@@ -1344,10 +1503,7 @@ impl State {
             Some((texture, record))
         });
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
-        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
-        {
+        if bind_cache() && self.host_targets.as_ref() == Some(&now) {
             return;
         }
         self.host_targets = Some(now);
@@ -1424,7 +1580,9 @@ impl State {
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
+        self.clear_all_host_roots();
+        self.host_vb_valid = false;
+        self.host_ib_valid = false;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -1635,44 +1793,49 @@ impl State {
             return false;
         }
         let l = &list.list;
+        let epoch = list.epoch();
+        let cache = bind_cache();
         // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
-            }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
-            }
-            if let Some((gpu, left)) =
-                crate::shadow::with_in_place(v.address, u64::from(v.size), |_, _, _, gpu, left| (gpu, left))
-            {
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: gpu,
-                    SizeInBytes: v.size.min(u32::try_from(left).unwrap_or(u32::MAX)),
+        if p.slots != 0 && !(cache && self.host_vb_valid && self.host_vb_mask == p.slots && self.host_vb_epoch == epoch) {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let count = (u32::BITS - p.slots.leading_zeros()) as usize;
+            let mut slots = p.slots;
+            while slots != 0 {
+                let slot = slots.trailing_zeros() as usize;
+                slots &= slots - 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                if let Some((gpu, left)) =
+                    crate::shadow::with_in_place(v.address, u64::from(v.size), |_, _, _, gpu, left| (gpu, left))
+                {
+                    views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size.min(u32::try_from(left).unwrap_or(u32::MAX)),
+                        StrideInBytes: v.stride,
+                    };
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                     StrideInBytes: v.stride,
                 };
-                continue;
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
-        }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
+            self.host_vb_valid = true;
+            self.host_vb_mask = p.slots;
+            self.host_vb_epoch = epoch;
         }
-        if indexed {
+        if indexed && !(cache && self.host_ib_valid && self.host_ib_epoch == epoch) {
             let v = self.index;
             let (gpu, left) = if let Some(hit) =
                 crate::shadow::with_in_place(v.address, u64::from(v.size), |_, _, _, gpu, left| (gpu, left))
@@ -1692,6 +1855,8 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.host_ib_valid = true;
+            self.host_ib_epoch = epoch;
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
@@ -1784,7 +1949,7 @@ impl State {
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
-            self.host_roots = [0; 2];
+            self.clear_all_host_roots();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1795,7 +1960,8 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        let domain = usize::from(compute);
+        if self.host_roots[domain] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1804,7 +1970,8 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.clear_host_roots(domain);
+            self.host_roots[domain] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1882,29 +2049,14 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
+                self.set_root_constants(list, compute, param, values);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
+                            self.set_root_srv(list, compute, param, m.directory);
                         }
                         continue;
                     }
@@ -1912,15 +2064,7 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
+                            Some(gpu) => self.set_root_srv(list, compute, param, gpu),
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -1959,14 +2103,10 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
+                    if srv {
+                        self.set_root_srv(list, compute, param, gpu);
+                    } else {
+                        self.set_root_cbv(list, compute, param, gpu);
                     }
                 }
             }
@@ -1974,15 +2114,7 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
+                        self.set_root_uav(list, compute, param, m.faults);
                     }
                     continue;
                 }
@@ -2060,14 +2192,7 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
-            // SAFETY: an open list; the address is in a live buffer.
-            unsafe {
-                if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
-                } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
-            }
+            self.set_root_uav(list, compute, param, gpu);
             return true;
         }
         let heap = match self.heaps[0] {
@@ -2111,14 +2236,7 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.set_root_table(list, compute, param, handle);
         true
     }
 
@@ -2194,14 +2312,7 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
-        }
+        self.set_root_table(list, compute, param, handle);
         true
     }
 
@@ -3075,6 +3186,11 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                for e in &mut self.host_constants[1] {
+                    if e.param == param {
+                        e.param = u32::MAX;
+                    }
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -3092,7 +3208,7 @@ impl State {
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.clear_host_roots(1);
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -3305,7 +3421,7 @@ impl State {
         };
         if done {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.clear_host_roots(1);
         }
     }
 
@@ -4175,7 +4291,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -4231,6 +4347,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.host_vb_valid = false;
         }
         true
     }
@@ -4341,7 +4458,7 @@ impl State {
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.clear_host_roots(1);
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, waited: false });
         IN_PLACE_INDIRECT[2].fetch_add(u64::from(in_place), Ordering::Relaxed);
@@ -4553,7 +4670,7 @@ impl State {
                     return false;
                 };
                 self.host_pipeline = 0;
-                self.host_roots[1] = 0;
+                self.clear_host_roots(1);
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -4628,7 +4745,7 @@ impl State {
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            self.clear_host_roots(1);
         }
         true
     }

@@ -84,6 +84,42 @@ struct Tracking {
 static TRACKED: LazyLock<Mutex<Tracking>> = LazyLock::new(Mutex::default);
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+/// Pooled D3D12 READBACK buffers `(capacity, resource)` reused across frames
+/// so water readbacks avoid per-frame `CreateCommittedResource` + `Release`.
+const POOL_MAX: usize = 64;
+struct PooledReadback(u64, ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; buffers are only returned to the
+// pool after their command list is dropped/reset post-GPU completion.
+unsafe impl Send for PooledReadback {}
+static READBACK_POOL: Mutex<Vec<PooledReadback>> = Mutex::new(Vec::new());
+
+fn acquire_readback(host: &crate::host::Host, total: u64) -> Option<(u64, ID3D12Resource)> {
+    let min_cap = total.max(1);
+    let max_cap = min_cap.saturating_mul(2).max(256 << 10);
+    {
+        let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(usize, u64)> = None;
+        for (i, entry) in pool.iter().enumerate() {
+            if entry.0 >= min_cap && entry.0 <= max_cap && best.is_none_or(|(_, cap)| entry.0 < cap) {
+                best = Some((i, entry.0));
+            }
+        }
+        if let Some((idx, _)) = best {
+            let entry = pool.swap_remove(idx);
+            return Some((entry.0, entry.1));
+        }
+    }
+    let buffer = host.read_back_buffer(min_cap)?;
+    Some((min_cap, buffer))
+}
+
+fn return_readback(cap: u64, buffer: ID3D12Resource) {
+    let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < POOL_MAX {
+        pool.push(PooledReadback(cap, buffer));
+    }
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,12 +240,21 @@ struct Subresource {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
+    capacity: u64,
     subresources: Vec<Subresource>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
     bindings: u64,
     restricted_bindings: u64,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            return_readback(self.capacity, buffer);
+        }
+    }
 }
 
 impl Back {
@@ -245,7 +290,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         total = footprint.Offset.checked_add(pitched)?;
         subresources.push(Subresource { index, footprint, rows });
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (capacity, buffer) = acquire_readback(host, total)?;
     for sub in &subresources {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -263,7 +308,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     Some(Back {
-        buffer, subresources, layout: target.layout, ticket: target.ticket,
+        buffer: Some(buffer), capacity, subresources, layout: target.layout, ticket: target.ticket,
         bindings: target.bindings, restricted_bindings: target.restricted_bindings,
     })
 }
@@ -303,10 +348,13 @@ pub(crate) fn land(back: &Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
     }
@@ -322,12 +370,12 @@ pub(crate) fn land(back: &Back) {
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, depth_pitch) {
             TILE_WARNING.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let totals = &mut tracked.landed;
     let copied_subresources = back.subresources.len() as u64;
