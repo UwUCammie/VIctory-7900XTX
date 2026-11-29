@@ -646,9 +646,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -4147,7 +4147,7 @@ impl State {
             let recording = self.recording;
             // Batch descriptor copies (`copy_from` / static null copies) and keep
             // dynamic-slot resources directly on this list's `kept_dynamic`.
-            let table_batch = crate::descriptor::host::copies_begin();
+            let table_batch = crate::descriptor::host::copies_begin(recording);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for (k, used) in group.snapshot_slots(n) {
@@ -4164,7 +4164,7 @@ impl State {
                 if list_views
                     && !(has_half && half.contains(&(slot, k * 8)))
                     && let Some(words) = crate::descriptor::record_at(handle)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some((entry_idx, mut listed)) = host.make_listed(recording, words, index)
                 {
                     if dynamic_view_fast {
                         host.dynamic_word_raw(index, listed.word);
@@ -4179,7 +4179,7 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                        } else if let Some(view) = crate::descriptor::host::listed_view_at(recording, entry_idx) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
@@ -4200,7 +4200,7 @@ impl State {
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                        crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
                     }
                     continue;
                 }
