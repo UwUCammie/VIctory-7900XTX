@@ -145,9 +145,10 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
-    /// them are not null.
+    /// them are not null (1 bit per slot: 128 KiB instead of 1 MiB).
     raw: u32,
-    twins: Vec<std::sync::atomic::AtomicBool>,
+    twins_count: u32,
+    twins: Vec<std::sync::atomic::AtomicU64>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
     written: Vec<std::sync::atomic::AtomicU32>,
@@ -1465,7 +1466,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
-            let made = host.twins.get(index as usize).map(|t| t.load(Relaxed));
+            let made = host.has_twins(index).then(|| host.twin_get(index));
             text.push_str(&format!(", its raw twin (made {made:?})"));
         }
         if let Some(at) = host.written.get(slot as usize) {
@@ -1758,7 +1759,10 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             raw,
-            twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            twins_count: if raw == 0 { 0 } else { count + extra },
+            twins: (0..if raw == 0 { 0 } else { (count + extra) as usize }.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -3160,7 +3164,7 @@ impl HostHeap {
                     views.tex_gen = tex_gen;
                 }
             }
-            let twins = self.twins.get(index as usize).is_some();
+            let twins = self.has_twins(index);
             let key = list_view_key(words);
             let entry_idx = if let Some(&entry_idx) = views.index.get(&key) {
                 let entry = &mut views.entries[entry_idx as usize];
@@ -3207,7 +3211,7 @@ impl HostHeap {
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                self.twin_set(index);
             } else {
                 self.clear_twin(index);
             }
@@ -3247,9 +3251,42 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    #[inline]
+    fn has_twins(&self, index: u32) -> bool {
+        index < self.twins_count
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn twin_get(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        (self.twins[(index >> 6) as usize].load(std::sync::atomic::Ordering::Relaxed) & bit) != 0
+    }
+
+    #[inline]
+    fn twin_set(&self, index: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let word = &self.twins[(index >> 6) as usize];
+        let bit = 1u64 << (index & 63);
+        if (word.load(Relaxed) & bit) == 0 {
+            word.fetch_or(bit, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn twin_clear(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= self.twins_count {
+            return false;
+        }
+        let word = &self.twins[(index >> 6) as usize];
+        let bit = 1u64 << (index & 63);
+        (word.load(Relaxed) & bit) != 0 && (word.fetch_and(!bit, Relaxed) & bit) != 0
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        self.has_twins(index).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
@@ -3258,19 +3295,15 @@ impl HostHeap {
         if !made {
             return self.clear_twin(index);
         }
-        if let Some(shown) = self.twins.get(index as usize) {
+        if self.has_twins(index) {
             self.put_twin(index);
-            shown.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.twin_set(index);
         }
     }
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if let Some(made) = self.twins.get(index as usize)
-            && made.load(Relaxed)
-            && made.swap(false, Relaxed)
-        {
+        if self.twin_clear(index) {
             if let Some(from) = null_desc(1) {
                 self.copy_from(self.raw + index, from);
             } else {
@@ -3283,8 +3316,29 @@ impl HostHeap {
     /// Slot `index` now views `resource` (or nothing of the host's), skipping
     /// the slot mutex and COM `AddRef`/`Release` when the kept resource is unchanged.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
+        // Dynamic slots (`index >= self.count`) belong exclusively to the active
+        // command list until GPU completion (`State::tables_done`): keep their
+        // resources in `TABLE_BATCH` -> `State::kept_dynamic` without locking
+        // `self.kept[index]` or pushing into the global `RETIRED` queue.
+        if index >= self.count
+            && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_ref(resource))
+        {
+            if self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+                && let Some(slot) = self.kept.get(index as usize)
+            {
+                let old = {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[index as usize].store(0, Release);
+                    slot.take()
+                };
+                if let Some(old) = old {
+                    retire(old);
+                }
+            }
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3309,8 +3363,25 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
+        if index >= self.count
+            && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_owned(&resource))
+        {
+            if self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+                && let Some(slot) = self.kept.get(index as usize)
+            {
+                let old = {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[index as usize].store(0, Release);
+                    slot.take()
+                };
+                if let Some(old) = old {
+                    retire(old);
+                }
+            }
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -6968,6 +7039,9 @@ struct TableBatch {
     on: bool,
     copies: Vec<(usize, usize)>,
     retired: Vec<ID3D12Resource>,
+    kept_dynamic: Vec<ID3D12Resource>,
+    kept_recent: [usize; 8],
+    kept_cursor: usize,
     to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     to_sizes: Vec<u32>,
     from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
@@ -6981,6 +7055,27 @@ impl TableBatch {
             self.copies.push((to, from));
         }
         self.on
+    }
+
+    #[inline]
+    fn keep_dynamic_ref(&mut self, resource: Option<&ID3D12Resource>) -> bool {
+        if !self.on {
+            return false;
+        }
+        if let Some(res) = resource {
+            let raw = windows::core::Interface::as_raw(res) as usize;
+            if !self.kept_recent.contains(&raw) {
+                self.kept_recent[self.kept_cursor & 7] = raw;
+                self.kept_cursor = self.kept_cursor.wrapping_add(1);
+                self.kept_dynamic.push(res.clone());
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn keep_dynamic_owned(&mut self, resource: &Option<ID3D12Resource>) -> bool {
+        self.keep_dynamic_ref(resource.as_ref())
     }
 }
 
@@ -7009,10 +7104,21 @@ pub(crate) struct TableBatchGuard {
     active: bool,
 }
 
+impl TableBatchGuard {
+    /// Flushes descriptor copies and drains dynamic-slot resources collected
+    /// during this table snapshot into the owning command list's keep list.
+    pub(crate) fn finish_into(mut self, out: &mut Vec<ID3D12Resource>) {
+        if self.active {
+            self.active = false;
+            copies_flush(Some(out));
+        }
+    }
+}
+
 impl Drop for TableBatchGuard {
     fn drop(&mut self) {
         if self.active {
-            copies_flush();
+            copies_flush(None);
         }
     }
 }
@@ -7021,7 +7127,12 @@ impl Drop for TableBatchGuard {
 /// dynamic table on this thread; flushes when the returned guard drops.
 pub(crate) fn copies_begin() -> TableBatchGuard {
     if table_batch() {
-        TABLE_BATCH.with(|b| b.borrow_mut().on = true);
+        TABLE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.on = true;
+            b.kept_recent = [0; 8];
+            b.kept_cursor = 0;
+        });
         TableBatchGuard { active: true }
     } else {
         TableBatchGuard { active: false }
@@ -7047,20 +7158,28 @@ fn fill_ranges(
     }
 }
 
-fn copies_flush() {
-    let (mut copies, mut retired, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
+fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
+    let (mut copies, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
             b.on = false;
             (
                 std::mem::take(&mut b.copies),
                 std::mem::take(&mut b.retired),
+                std::mem::take(&mut b.kept_dynamic),
                 std::mem::take(&mut b.to_starts),
                 std::mem::take(&mut b.to_sizes),
                 std::mem::take(&mut b.from_starts),
                 std::mem::take(&mut b.from_sizes),
             )
         });
+    if !kept_dynamic.is_empty() {
+        if let Some(out) = keep_out {
+            out.append(&mut kept_dynamic);
+        } else {
+            crate::host::retire_resources(kept_dynamic.drain(..));
+        }
+    }
     if !copies.is_empty()
         && let Some(host) = host()
     {
@@ -7090,6 +7209,7 @@ fn copies_flush() {
     }
     copies.clear();
     retired.clear();
+    kept_dynamic.clear();
     TABLE_BATCH.with(|b| {
         let mut b = b.borrow_mut();
         if b.copies.capacity() < copies.capacity() {
@@ -7097,6 +7217,9 @@ fn copies_flush() {
         }
         if b.retired.capacity() < retired.capacity() {
             b.retired = retired;
+        }
+        if b.kept_dynamic.capacity() < kept_dynamic.capacity() {
+            b.kept_dynamic = kept_dynamic;
         }
         if b.to_starts.capacity() < to_starts.capacity() {
             b.to_starts = to_starts;

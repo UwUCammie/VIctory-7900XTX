@@ -638,6 +638,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Host resources referenced by dynamic descriptor slots of this list,
+    /// kept alive until GPU completion (`tables_done`) without locking per-slot
+    /// `HostHeap::kept` or the global `RETIRED` queue.
+    kept_dynamic: Vec<ID3D12Resource>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -655,6 +659,9 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         crate::descriptor::release_dynamic_many(&self.dynamic);
+        if !self.tables_gone && !self.kept_dynamic.is_empty() {
+            crate::host::retire_resources(self.kept_dynamic.drain(..));
+        }
     }
 }
 
@@ -678,6 +685,7 @@ impl State {
         // every table made: the frame asks for 12,500 of them. leotux 26c0cbf.)
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
+        self.kept_dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -4137,9 +4145,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            // Batch descriptor copies (`copy_from` / static null copies) and slot
-            // resource retirements across the whole dynamic table snapshot.
-            let _table_batch = crate::descriptor::host::copies_begin();
+            // Batch descriptor copies (`copy_from` / static null copies) and keep
+            // dynamic-slot resources directly on this list's `kept_dynamic`.
+            let table_batch = crate::descriptor::host::copies_begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for (k, used) in group.snapshot_slots(n) {
@@ -4267,6 +4275,7 @@ impl State {
                     }
                 }
             }
+            table_batch.finish_into(&mut self.kept_dynamic);
             made.push((slot, first * 32));
         }
         made
