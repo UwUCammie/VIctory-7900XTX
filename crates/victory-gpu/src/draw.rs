@@ -3797,6 +3797,7 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            let dynamic_view_fast = crate::toggled!("VICTORY_DYNAMIC_VIEW_FAST");
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -3806,17 +3807,23 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
                 // (What shaders ask of a typed view in a table: its kind.)
-                host.dynamic_word(index, crate::descriptor::view(table + u64::from(k) * 32).as_ref());
+                if !dynamic_view_fast {
+                    host.dynamic_word(index, crate::descriptor::view(handle).as_ref());
+                }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 // The cache uses the title's format. Half moves need the
                 // unsigned view made in the table path below.
                 if list_views
                     && !half.contains(&(slot, k * 8))
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some(words) = crate::descriptor::record_at(handle)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    if dynamic_view_fast {
+                        host.dynamic_word_raw(index, listed.word);
+                    }
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -3845,7 +3852,7 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            host.mirror_after(list, title + k, handle);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -3854,7 +3861,11 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let view = crate::descriptor::view(handle);
+                if dynamic_view_fast {
+                    host.dynamic_word(index, view.as_ref());
+                }
+                match view {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
