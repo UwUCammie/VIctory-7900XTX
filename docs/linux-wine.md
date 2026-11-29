@@ -1348,6 +1348,35 @@ branch: 960x540 and FSR 4); colour noise on the parked car's sill, which this br
 show. The title loads slower, so the two runs' stretches are not the same moments of the walk
 (the parking lot in both). No device lost and no amdgpu timeout in either.
 
+### Copies into textures kept from our uploads (Xeltax/VIcky 3f398f6e, runs 288-289, 2026-11-29)
+
+The title fills some textures by a copy on the card (printed clothes, face decals, the boat's
+stickers): their title memory never holds what the copy brings. An upload of that memory,
+asked by one list before another list recorded the copy, could reach the queue after the
+copy and write over it: in VIcky's boat runs the shirt was wrong in 6 or 7 of 9. VIcky keeps
+the copied levels and copies them back (900 lines). Here the uploads are decided at the
+list's submission (`PreludeUpload::finish_refresh`), so the same fix is a check there: an
+upload into a texture another list's copy wrote since is left out; a copy in the list itself
+comes after its prelude and keeps it (`VICTORY_COPY_OVER_TITLE`'s base). On by default;
+`VICTORY_COPY_DEST_KEEP=0`: as before (switchable in a run with `VICTORY_AB`).
+
+Runs 288 (on) and 289 (off), the boat mission from a copy of our save, 300 s read from 150 s:
+64 to 127 uploads left out in 288, so the race happens here too; the shirt and the stickers
+were right in both runs' pictures (one run each: the fault came in some runs only). 34.2 and
+30.6 ms a frame, the card busy 96 and 97 %: one run each, and boat runs swing by about 2 a
+second between launches; the check is one look-up a deferred upload and leaves out about 100
+copies in 300 s, so the card's time should not move (an A/B run would tell).
+
+The fork's pull requests 32, 33, 39 and 40 (UwUCammie) merged after: mip layout without
+allocations, the compositor's root signature built under Wine, fewer waits on the guards'
+lock, and `VICTORY_SKIP_BINK` (`intro`: the startup movies; now in `play-1080p.sh`).
+
+Run 290, all of it, in town as run 286, with `VICTORY_SKIP_BINK=intro`: 39.7 ms a frame (25.2
+a second; 286: 41.7), the card busy 93 %, waiting for the guards 23.6 ms (25.9), changing
+protections 6.9 (7.5): no step back, the card still the wall. Of the three movies opened, the
+first (3840x2160, 450 frames: the logos) was skipped; the two 1920x1080 ones (1350 and 1558
+frames) came after the first frame of the world and played, as `intro` asks. No device lost.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

@@ -568,6 +568,20 @@ pub(crate) fn host_written(resource: This) {
     }
 }
 
+/// A copy or resolve recorded in `list` writes `resource` ([`host_written`]),
+/// and `list` says so to its own uploads ([`PreludeUpload::over_a_copy`]).
+pub(crate) fn copied_into(list: &HostList, resource: This) {
+    let _ = list.first_use(COPIED_HERE | resource as usize);
+    host_written(resource);
+}
+
+/// [`HostList::first_use`]'s key for a texture the list's copy wrote.
+const COPIED_HERE: usize = 1 << 62;
+
+/// Uploads of title memory left out at their list's submission: another
+/// list's copy wrote the texture since ([`PreludeUpload::over_a_copy`]).
+static OVER_A_COPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
@@ -839,6 +853,29 @@ impl PreludeUpload {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
+    }
+
+    /// Xeltax/VIcky 3f398f6e, as uploads are decided here
+    /// (`VICTORY_COPY_DEST_KEEP=0`: as before). Whether this upload is
+    /// left out: the title's copy into the texture, recorded in another list
+    /// after this one asked, may be on the queue before this list, and the
+    /// upload of title memory would land over it. The title fills such a
+    /// texture by the copy only (clothing and face decals, the boat's
+    /// stickers): its memory never held what the copy brings. A copy in
+    /// `list` itself is after the upload on the queue, and keeps it.
+    pub(crate) fn over_a_copy(&self, list: &HostList) -> bool {
+        if !crate::toggled!("VICTORY_COPY_DEST_KEEP")
+            || !host_wrote(self.resource)
+            || list.used(COPIED_HERE | self.resource)
+        {
+            return false;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = OVER_A_COPY.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(uploads = n, "uploads of title memory left out: another list's copy wrote the texture since (VICTORY_COPY_DEST_KEEP)");
+        }
+        true
     }
 
     /// Called on the submitting thread after `self.staging.refresh()` has

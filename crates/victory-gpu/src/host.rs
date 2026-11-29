@@ -8021,6 +8021,9 @@ impl HostList {
         batch.refresh_textures();
         let mut uploads = Vec::new();
         for upload in textures {
+            if upload.over_a_copy(self) {
+                continue;
+            }
             if let Some(first_upload) = upload.finish_refresh() {
                 uploads.push((upload, first_upload));
             }
