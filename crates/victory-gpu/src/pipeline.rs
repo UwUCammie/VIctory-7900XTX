@@ -509,6 +509,13 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
+    // `VICTORY_AB=<s>,VICTORY_SKIP_PIPELINES`: the list left out by turns.
+    static BIT: OnceLock<Option<u32>> = OnceLock::new();
+    if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SKIP_PIPELINES"))
+        && !crate::ab::on(bit)
+    {
+        return None;
+    }
     p.shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
