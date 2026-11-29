@@ -5243,10 +5243,25 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
+/// MRU safe-range entries a thread remembers (`VICTORY_FIND_RANGE`): covers
+/// thousands of distinct sub-ranges (such as per-draw CBVs) inside the same
+/// title buffer without missing the exact `(address, len)` cache.
+const FOUND_RANGES_MOST: usize = 8;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+
+/// Safe sub-range `(start, limit, end, changed, shadow)` of a [`BUFFERS`]
+/// entry: for any `[a, e)` with `start <= a < limit` and `e <= end`, no other
+/// key in `BUFFERS` can match ahead of this entry while `BUFFERS_CHANGED == changed`.
+struct FoundRange {
+    start: u64,
+    limit: u64,
+    end: u64,
+    changed: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5254,11 +5269,18 @@ thread_local! {
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// MRU safe sub-ranges of [`BUFFERS`] entries (`VICTORY_FIND_RANGE`).
+    static FOUND_RANGES: std::cell::RefCell<Vec<FoundRange>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
 fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
+}
+
+/// Whether [`FOUND_RANGES`] is kept (`VICTORY_FIND_RANGE=0`: not).
+fn find_range() -> bool {
+    crate::toggled!("VICTORY_FIND_RANGE")
 }
 
 fn found_at(address: u64, len: u64) -> usize {
@@ -5268,11 +5290,29 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+    let shadow = if find_range() {
+        FOUND_RANGES.with(|f| {
+            let mut f = f.borrow_mut();
+            let pos = f
+                .iter()
+                .position(|r| r.changed == changed && address >= r.start && address < r.limit && end <= r.end)?;
+            let got = f[pos].shadow.upgrade()?;
+            if pos > 0 {
+                f[..=pos].rotate_right(1);
+            }
+            Some(got)
+        })
+    } else {
+        None
+    }
+    .or_else(|| {
+        FOUND.with(|f| {
+            let f = f.borrow();
+            let (a, n, at, shadow) = f.get(found_at(address, len))?;
+            ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        })
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
@@ -5288,6 +5328,26 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
             f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
+/// Remembers a safe sub-range `[start, limit)` (with entry ending at `end`)
+/// while `changed` was the count.
+fn remember_range(start: u64, limit: u64, end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND_RANGES.with(|f| {
+        let mut f = f.borrow_mut();
+        if let Some(pos) = f.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
+            f[pos].changed = changed;
+            f[pos].shadow = Arc::downgrade(shadow);
+            if pos > 0 {
+                f[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        if f.len() == FOUND_RANGES_MOST {
+            f.pop();
+        }
+        f.insert(0, FoundRange { start, limit, end, changed, shadow: Arc::downgrade(shadow) });
     });
 }
 
@@ -5440,10 +5500,24 @@ fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { end: entry_end, shadow: Some(shadow) })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                    let mut ranged = false;
+                    if find_range() {
+                        let next = map
+                            .range((std::ops::Bound::Excluded(*key), std::ops::Bound::Unbounded))
+                            .next()
+                            .map(|(nk, _)| nk.0);
+                        if next != Some(key.0) {
+                            remember_range(key.0, next.unwrap_or(u64::MAX), *entry_end, changed, shadow);
+                            ranged = true;
+                        }
+                    }
+                    if !ranged {
+                        remember(address, len, changed, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }
