@@ -2067,6 +2067,42 @@ stays on.
 
 Unit tests under Wine: 451 pass, 4 fail, the four that fail on the branch.
 
+### Faces and characters: issue #56's leads (runs 380-386, 2026-11-30)
+
+Ported from other builds, on top of pull requests 71 and 72. Pictures: the prison's
+interview and the boat mission's cutscene from a copy of our save, `VICTORY_CAPTURE_WORLD=1`,
+the same shots found across runs by picture likeness (cutscenes run on time, so frame
+numbers do not line up), brightened before judging. Cost: two town runs, `VICTORY_AB=10`
+with five switches, the order reversed in the second (runs 384, 385), read with
+`ab-fit.py` from the run where the switch is a low bit.
+
+| Change | Source | Seen working | Cost in town (median fit) | |
+|---|---|---|---|---|
+| BC7 dictionary entries: all 32 index slots read in order, the word after the widths being pixel 0's | VIctory-NVIDIA #1408 (checked against `BCPack.dll` by its author) | `bc7_dictionary_indices_line_up` now checks that layout against our tables, and passes | (no switch) | merged |
+| `VICTORY_DSTORAGE_STAGED` (on; `all` also plain reads; `0` off): zlib and BCPack requests decoded into a worker's own buffer, then copied into title memory in one go: nothing half-decoded for the card to read | n-romanovich/NVIctory 5add7358, its `dstorage.rs` only | 17.7 GB staged in 150 s at the boat, 16-18 s of copying on the loading threads (1.0-1.1 GB/s) | -0.70 ± 0.52 ms | merged |
+| `VICTORY_THIN_BAKE` (on): the decoration bake's programs known by name (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`), not by four hashes; under `VICTORY_THIN` a list that binds one has its calls translated at the call | fcompanies c63780a7 with MJ26gaming 10ac68f9 | 12 log lines (up to 128 lists) of bake binds per run, each bake program logged once, none of them among the four old hashes | -0.70 ± 0.32 ms | merged |
+| `VICTORY_KEPT_SWEEP` (on; `0` counts only; a number from 2: frames): a slot kept on another texture by `VICTORY_KEEP_SHOWN` and still on it 120 frames later with the title's record unchanged is remade from its new view | MJ26gaming 7b0084ab + 0cccaf65 | 1,835-1,895 slots remade at the boat, 311-476 in town; the sweep 5 µs a frame | +0.16 ± 0.47 ms | merged |
+| `VICTORY_KEEP_SHOWN=checked`: a slot moved to a texture of the same description elsewhere is kept on the old one only if the first and last 4 KiB of both are equal, neutral otherwise | VIctory-NVIDIA #280 (#2102 would make it the default) | run 383: 249 kept, 66,832 shown neutral | (separate runs) | merged, off: the default stays 1, as on VIctory-NVIDIA's main |
+| `VICTORY_COPY_CLIP`: a texture copy larger than its destination level cut to it | MJ26gaming 73774182 | never: 0 copies cut at the boat or in town | -0.56 ± 0.58 ms | held (`i56-held`) |
+| `VICTORY_SKIN_FILL`: skin's probe atlas given the light stand-in's value | BrayanOfficiel 7591da38 (Dathinel 1a57fd88) | fills every frame, ~2,000 skin draws in 10 s; but no picture changed: the office and the hairdresser's close-ups (runs 380, 381) differ by less than 1 level in 255 on the faces | -0.65 ± 0.24 ms | held (`i56-held`) |
+| `VICTORY_PORT_LATE`: pages learnt by card-step learning booked, and placed in port 1's in-place area at the next run | SlaktarnVI 4e355e19 | not run | | held (`i56-held`), off |
+
+Not ported:
+
+- `VICTORY_GROUP_COHERENT` (VIctory-NVIDIA #2664, wrong expressions on AMD under Proton,
+  which needs `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_heap` as well): it aims at the face
+  network's formula program `0aa7934094794dbf`, which `VICTORY_RAW_TYPED_LOADS` has read
+  through raw loads here since 2026-11-27 (point 11 of the list above, run 117: lips follow
+  the lines), with descriptor heaps on.
+- `VICTORY_LAND_ECHO=0` (Raptorbk45 997aa3ad, faces without skin in the boat cutscene on an
+  RX 9070 XT): the defect does not show here; faces have their skin in runs 379-386.
+- The lips (fsrajner c36478c3; the fork's pull request 74, UwUCammie) belong to issue #67
+  (translator).
+
+The shiny, "plastic" skin seen in the office and at the hairdresser's is neither
+`VICTORY_SKIN_FILL` nor the reflections' stand-in: `VICTORY_AMBIENT_SPECULAR=0` (run 382)
+leaves the cheeks as they are and blots the picture frames' glass. Left aside.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
