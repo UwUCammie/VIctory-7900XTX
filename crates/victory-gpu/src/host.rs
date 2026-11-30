@@ -3184,8 +3184,14 @@ mod relay_tests {
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before (run 45).
+/// all at once ran the slots out before (run 45). With
+/// `VICTORY_AB=<s>,VICTORY_LATE_WAIT_LISTS` (diagnostics builds) its on-phases
+/// take 512 (SlaktarnVI #15), the off-phases the value set (issue #58).
 fn late_most() -> usize {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_LATE_WAIT_LISTS") == Some(true) {
+        return 512;
+    }
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
