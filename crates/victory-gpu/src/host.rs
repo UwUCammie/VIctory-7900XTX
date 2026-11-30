@@ -11137,7 +11137,15 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
-                None
+                // (The interface on its own plane: the picture as shown, put together in the back buffer.)
+                crate::popwatch::on()
+                    .then(|| {
+                        list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let taken = crate::popwatch::take(&self.device, list, &back);
+                        list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        taken
+                    })
+                    .flatten()
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
