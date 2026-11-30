@@ -1937,6 +1937,67 @@ The same within run-to-run spread: foxhound's 533 → 100 ms at a scene start do
 this machine, where the frame is the card's. The thread stays the default (it came with pull
 request 63, measured there); the switch is for comparing. All six kept.
 
+### The shores: sand drawn, and with its own texture (issue #55, runs 358-373, 2026-11-30)
+
+Four picture fixes from other builds were tried; two are kept.
+
+- **Kept: the terrain's mesh records** (Slaktarn700/SlaktarnVI `69902468`, after
+  ReTerryDavis/ReVIctory `f1654756`; VIctory-NVIDIA #996 is the same fix). The indirect mesh
+  records the terrain's tessellation counts itself are `(n, 0, 0)`; the clamp multiplied the
+  counts out and ran nothing, so the sand of beaches and banks was never drawn and the water
+  met a dark band under the trees. Now a mesh record with a first count is run as
+  `(n, 1, 1)`, in the clamp of one record and the batched clamp alike.
+  `VICTORY_MESH_ONE_DIM=0`: as before. (Run 266 saw "no visible change" in the boat; it never
+  faced a bank in the shot below.)
+- **Kept: the terrain's page table** (readmet3xt-lab/foxhound `39e33eb0` = VIctory-NVIDIA
+  #1183, seabed-dev, `cfa18bfb`). An unordered-access texture with neither the target nor the
+  depth flag, of at most 1 MiB with its levels, gets its host copy when a view of it is
+  written into a view heap: the terrain's page table is only ever taken from the heap by an
+  index, no list names it, and its slot waited for the whole run, so every lookup gave page 0.
+  `VICTORY_UNORDERED_NOW_KB` sets the size (1024 by default; 0: as before). Reached with
+  `VICTORY_PORT_DESCRIPTORS=1`: the log's count passed 256 in each run with it.
+- **Not kept: small textures back to back** (VIctory-NVIDIA #1264, `71add4c9`): a view no
+  longer makes a neighbour that starts inside its first 4 KiB stale when their bytes do not
+  meet, and views at address 0 are left out. Its effect shows in the log (the first 48 stale
+  views said were all at address 0 without it, true replacements with it), but no frame here
+  changed: no black walls on far buildings either way. On the fork's branch `i55-held`
+  (`VICTORY_STALE_TEXTURES=head` there is the rule before).
+- **Not kept: the packed light read as bytes** (n-romanovich/NVIctory `19a45d19`): a view
+  placed on a texture the card writes copied again when the list had uploaded that view from
+  title memory first. The 59 such views of each run (R9G9B9E5, `read_as=67`) are reached, but
+  no frame changed. On `i55-held` too (`VICTORY_ALIAS_AFTER_UPLOAD=0`), with the list's last
+  source per view cleared with the list, which NVIctory's version does not do.
+- SlaktarnVI's texture fixes of the same commit (no title-memory write lost, a card copy no
+  longer overwritten: `texture.rs` +993, `shadow.rs` +1,415, a new `shadow/pending.rs`) are
+  built on their own upload bookkeeping, far from ours, and nothing seen here points to them:
+  not ported, a session of its own if a symptom comes up.
+
+The boat mission from a copy of our save, every eighth frame kept, at the shot "Les
+milliardaires. Le mec grave drôle de Dad Mom. Tous !" (about 5,650 frames after the first of
+the world), one run per setting:
+
+| Run | Setting | The bank behind the boat |
+|---|---|---|
+| 358 | all four off | no sand, a dark band at the water |
+| 359 | all four on | a beach of sand along the bank |
+| 362 | all but the mesh records | no sand, the dark band |
+| 363 | all but the page table | sand, in diagonal strips of one tile repeated |
+| 364 | all but the neighbours | as 359 |
+| 365 | all but the packed light | as 359 |
+
+The pictures are in `~/Games/victory-logs/i55-pictures/` (`shore-pair.png`, `iso.png`,
+`zoom.png`). The town walk never faces a shore; its frames (runs 360, 361) show nothing broken
+either way.
+
+Town as in the sections above (300 s read from 150 s), each run's 5 s lines fitted on the
+draws: with the two kept against both off, +0.50 ± 0.51 ms a frame (runs 370-373, the medians
+25.2 and 25.8 against 25.3 and 26.0 ms); with all four against none, +0.84 ± 0.47 (runs
+366-369); the eight together, +0.70 ± 0.35. The card's gfx engine is 90-92 % busy in all of
+them: if there is a cost, it is the ground now drawn. Unit tests under Wine: victory-gpu 446
+pass with the three new tests, the branch's 4 fail, and
+`ask_one_wave_groups_by_reservation_and_caches_unwatched` once (it passes alone, 3 of 3). No
+card hang in the sixteen runs.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
