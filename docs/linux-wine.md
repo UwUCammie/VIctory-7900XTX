@@ -1883,6 +1883,60 @@ of them, through the subtitle's change; 0.0 null raw twins of 569 a frame not on
 The log's warnings are the branch's, in the same numbers. No card hang in the four runs.
 Merged: less processor work, the same picture.
 
+### Small fixes from other builds: a freeze, TVs and calls, retired objects, XAsync, DRED (issue #54, runs 352-357, 2026-11-30)
+
+Six ports, a commit each:
+
+- **A wait for landings that never ends** (trustno1-coder/VIctory-NVIDIA #1591, 101Leafy,
+  `afe65856`): `relay_wait` with the line empty and not settling, its wait still not met,
+  gives up (no landing would wake it again), said once and counted on the relay's frame line
+  ("waits for landings given up with nothing left to land"). Never fired in runs 352-357.
+- **`XAsyncGetStatus` racing a completion** (readmet3xt-lab/foxhound PR #23, in their
+  v0.8.1): a waiting call returns the result the completion published, no longer `E_PENDING`
+  read while the provider's cleanup runs; a completion claims the call first and runs cleanup
+  without a lock. Their regression test comes with it and passes.
+- **TVs, phone calls and reverb** (VIctory-NVIDIA `eca45ac2`, Yve, and its follow-up
+  `03183b82` that ramps the gain from `beginScale` to `endScale`): the audio DSP computes the
+  title's mono convolutions of 1,024 frames instead of giving zeros. `VICTORY_DSP_CONVOLVE=0`
+  turns it off, `VICTORY_DSP_GAIN` scales it (default 2). 151 such streams were computed in ten
+  minutes of town (run 352), 101 to 107 in three minutes of the boat mission, none with the
+  switch off (run 355). Not checked by ear: the game's own stream, recorded with
+  `parec --monitor-stream` (`tools/audio-rec.sh`), is not the same sample for sample between
+  two runs of the same build, and its level is the same within 0.1 dB with and without
+  (-27.2 dBFS in all five boat runs), so a recording does not tell the reverb apart.
+- **Retired objects** (readmet3xt-lab/foxhound `VICTORY_BURY_ASIDE`, v0.8): the fork's pull
+  request 63 already drops them on a `victory-bury` thread; this adds foxhound's off switch
+  (`VICTORY_BURY_ASIDE=0`: dropped by the caller as before) and its bound (while more than a
+  million wait for that thread, the caller drops its own, said in the log; never reached here).
+- **DRED report** (lobomfz/VIctory-xmem `fe13f182`): `log_removal_context` behind a `Once`,
+  so a second thread that finds the device removed waits for the first one's report rather
+  than ending the process before the device-removed data is written to the log.
+- **A title assertion** (eikkapine/victory-amd `ecd57c1d`): the `int3` at `+0x4dcbc9d`,
+  between a `jmp` back and a `jmp` to its function's exit, made a `nop` (it ended play on
+  Windows 10 with an RX 7600). Never seen here; the bytes match our title (`done=Done` in the
+  log). `VICTORY_ASSERT_NOP=0` leaves it.
+
+Unit tests under Wine: victory-gpu 444 pass and the branch's same 4 fail; victory-hle 174
+pass and 2 fail, victory-loader's 56 pass and its `load_probe` test fails, all three for this
+prefix's reasons (Wine's `ws2_32` has no `WSAConnectByList`, the temporary folder is not NTFS,
+a cargo spawned from a test). The XAsync and DSP tests all pass.
+
+Town, ten minutes (run 352, the play settings): 25.2 ms a frame (median), no card hang, no wait
+given up, 249 warnings in the log against 247 in run 348. Boat mission from our own save (a
+scene that starts with the load), three minutes each, frame times from MangoHud's log
+(`MANGOHUD_CONFIG=...,autostart_log=1,log_interval=0`), the first minute:
+
+| Run | Retired objects | p99 ms | Frames over 60 ms | Over 100 ms |
+|---|---|---|---|---|
+| 353 | on their thread | 62.7 | 23 | 2 |
+| 356 | on their thread | 59.1 | 19 | 3 |
+| 354 | by the caller (`=0`) | 59.6 | 18 | 5 |
+| 357 | by the caller (`=0`) | 58.7 | 19 | 4 |
+
+The same within run-to-run spread: foxhound's 533 → 100 ms at a scene start does not show on
+this machine, where the frame is the card's. The thread stays the default (it came with pull
+request 63, measured there); the switch is for comparing. All six kept.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
