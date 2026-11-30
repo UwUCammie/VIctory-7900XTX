@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// A pixel program of the title's decoration bake, by its name
+    /// ([`bake_name`]).
+    #[cfg(windows)]
+    pub(crate) bakes: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -113,14 +117,26 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            #[cfg(windows)]
+            let bakes = bake_name(bytes).inspect(|name| {
+                tracing::info!(
+                    name,
+                    %hash,
+                    among_the_four_hashes = crate::draw::BAKE_PIXEL_SHADERS.contains(&hash.as_str()),
+                    "a pixel program of the decoration bake, known by its name (VICTORY_THIN_BAKE)"
+                );
+            });
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                bakes: bakes.is_some(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -467,6 +483,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Whether one of the containers of the title pipeline `this` is one `f`
+/// picks (false for none bound). Known at the call, before any host
+/// pipeline is made.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
 /// Host pipelines queued and not made yet.
@@ -928,4 +952,27 @@ mod tests {
             );
         }
     }
+}
+
+/// The name of the title's decoration bake a container holds
+/// (`PS_DecorationBlend_*`, `PS_BakeDecorations_*`: 51 programs), if it is
+/// one of them. The four hashes `crate::draw` knew them by missed the one
+/// the cutscenes' faces are baked with (`PS_DecorationBlend_0011`,
+/// fcee612943c008e0): its sources were not on the card and the face came out
+/// black (MJ26gaming/victory-rdna4 10ac68f9).
+#[cfg(windows)]
+fn bake_name(bytes: &[u8]) -> Option<&str> {
+    [&b"PS_DecorationBlend_"[..], b"PS_BakeDecorations_"].iter().find_map(|name| {
+        let at = bytes.windows(name.len()).position(|w| w == *name)?;
+        let len = bytes[at..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).unwrap_or(bytes.len() - at);
+        std::str::from_utf8(&bytes[at..at + len]).ok()
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn bake_programs_are_known_by_name() {
+    assert_eq!(bake_name(b"..\0PS_DecorationBlend_0011_ff00f5de_Wrapped\0.."), Some("PS_DecorationBlend_0011_ff00f5de_Wrapped"));
+    assert_eq!(bake_name(b"PS_BakeDecorations_0100_583f45fe_Wrapped"), Some("PS_BakeDecorations_0100_583f45fe_Wrapped"));
+    assert_eq!(bake_name(b"PS_PedSkin_0001"), None);
 }
