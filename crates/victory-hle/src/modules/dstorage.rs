@@ -836,6 +836,8 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let staged_mb = STAGED_WINDOW[0].swap(0, Ordering::Relaxed) / 1_000_000;
+            let staged_copy_ms = STAGED_WINDOW[1].swap(0, Ordering::Relaxed) as f64 / 1e6;
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -844,6 +846,8 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                staged_mb,
+                staged_copy_ms = format_args!("{staged_copy_ms:.1}"),
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
@@ -1606,6 +1610,113 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Whether a request's bytes are made in a buffer of the worker's and copied
+/// into title memory in one go when they are all there
+/// (`VICTORY_DSTORAGE_STAGED`, default on for zlib and BCPack requests;
+/// `all`: raw reads too; `0`: everything made in place, as before).
+/// A decode takes milliseconds (a 4 MiB BC7 texture), and a texture pass or
+/// the card that reads the destination meanwhile takes half-decoded blocks:
+/// faces in coloured 4x4 confetti until the texture is looked at again
+/// (n-romanovich/NVIctory 5add7358). The copy takes a fraction of that.
+fn staged(options: u64) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Staged {
+        Off,
+        Decoded,
+        All,
+    }
+    static MODE: std::sync::LazyLock<Staged> = std::sync::LazyLock::new(|| {
+        let mode = match std::env::var("VICTORY_DSTORAGE_STAGED")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("0") => Staged::Off,
+            Ok("all") => Staged::All,
+            _ => Staged::Decoded,
+        };
+        tracing::info!(
+            mode = match mode {
+                Staged::Off => "off",
+                Staged::Decoded => "decoded",
+                Staged::All => "all",
+            },
+            "dstorage: requests made beside and copied in (VICTORY_DSTORAGE_STAGED)"
+        );
+        mode
+    });
+    let mode = *MODE;
+    // Diagnostics: on and off by turns (on: decoded, or all if asked).
+    #[cfg(feature = "diagnostics")]
+    let mode = match victory_gpu::switched("VICTORY_DSTORAGE_STAGED") {
+        Some(false) => Staged::Off,
+        Some(true) if mode != Staged::All => Staged::Decoded,
+        _ => mode,
+    };
+    match mode {
+        Staged::Off => false,
+        Staged::Decoded => options & (ZLIB | BCPACK) != 0,
+        Staged::All => true,
+    }
+}
+
+/// The worker's buffer is kept between requests up to this size, and
+/// dropped after a larger one (a worker per core, so at most cores x 16 MiB
+/// held; a 2K BC7 texture with its mips is 5.3 MiB, a 4K one 21 MiB).
+const STAGE_KEPT: usize = 16 << 20;
+
+/// Staged requests since the start, their bytes, the copies' nanoseconds,
+/// and the largest; the bytes and nanoseconds again for the debug summary.
+static STAGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STAGED_WINDOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Runs `fill` on `len` bytes of the worker's buffer, then hands `put` what
+/// it produced (all of it, or the start a short zlib stream fills). A fill
+/// that fails puts nothing: the destination keeps what it held, rather
+/// than a part decoded.
+fn stage(
+    len: usize,
+    fill: &mut impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    put: impl FnOnce(&[u8]),
+) -> Result<(), HRESULT> {
+    thread_local! {
+        static STAGE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    STAGE.with_borrow_mut(|stage| {
+        // Only what it grows by is zeroed; `fill` writes what it reports.
+        stage.resize(len, 0);
+        let filled = fill(&mut stage[..len]);
+        let result = filled.map(|n| {
+            let started = std::time::Instant::now();
+            put(&stage[..n.min(len)]);
+            let nanos = started.elapsed().as_nanos() as u64;
+            let n = n.min(len) as u64;
+            STAGED_WINDOW[0].fetch_add(n, Ordering::Relaxed);
+            STAGED_WINDOW[1].fetch_add(nanos, Ordering::Relaxed);
+            let requests = STAGED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = STAGED[1].fetch_add(n, Ordering::Relaxed) + n;
+            let copying = STAGED[2].fetch_add(nanos, Ordering::Relaxed) + nanos;
+            let largest = STAGED[3].fetch_max(len as u64, Ordering::Relaxed).max(len as u64);
+            if requests <= 4 || requests.is_power_of_two() {
+                static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+                let since = FIRST.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+                tracing::info!(
+                    requests,
+                    mb = bytes / 1_000_000,
+                    copy_ms = format_args!("{:.1}", copying as f64 / 1e6),
+                    copy_gb_per_s = format_args!("{:.1}", bytes as f64 / copying.max(1) as f64),
+                    largest_kb = largest >> 10,
+                    since_s = format_args!("{since:.1}"),
+                    "dstorage: requests staged then copied in (VICTORY_DSTORAGE_STAGED), since the first"
+                );
+            }
+        });
+        if stage.capacity() > STAGE_KEPT {
+            *stage = Vec::new();
+        }
+        result
+    })
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1616,16 +1727,28 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let staged = staged(request.options);
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first, and until the
-        // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
-        drop(writing);
+        let filled = if staged {
+            // Decoded beside, then copied in one go: the guarded blocks are
+            // open for the copy only.
+            stage(len, &mut fill, |bytes| {
+                let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+                out[..bytes.len()].copy_from_slice(bytes);
+                drop(writing);
+            })
+        } else {
+            // Raw reads land through the kernel, which does not fault into the
+            // GPU side's guard on title buffers; open them first, and until the
+            // bytes are there.
+            let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+            let filled = fill(out).map(drop);
+            drop(writing);
+            filled
+        };
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -1643,7 +1766,7 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(&pages, offset, len, staged, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1661,17 +1784,25 @@ fn into_destination(
     Ok(())
 }
 
-/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first;
+/// `staged`: beside, then copied there ([`stage`]).
 fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
+    staged: bool,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = if staged {
+            stage(len, &mut fill, |bytes| {
+                window.bytes()[..bytes.len()].copy_from_slice(bytes)
+            })
+        } else {
+            fill(window.bytes()).map(drop)
+        };
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
