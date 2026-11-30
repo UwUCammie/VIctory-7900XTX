@@ -722,8 +722,45 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let (mut l0, mut l1, mut l2, mut l3) = (K[0], K[1], K[2], K[3]);
     let mut ptr = bytes.as_ptr();
     let full = bytes.len() / 64;
-    for _ in 0..full {
-        // SAFETY: `ptr..ptr+64` is inside `bytes` for all `full` iterations.
+    let mut i = 0;
+    while i + 2 <= full {
+        // SAFETY: `ptr..ptr+128` is inside `bytes`; prefetching past the end is architecturally a no-op.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(384).cast());
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.add(448).cast());
+            }
+            let a0 = read_le64(ptr);
+            let b0 = read_le64(ptr.add(8));
+            let a1 = read_le64(ptr.add(16));
+            let b1 = read_le64(ptr.add(24));
+            let a2 = read_le64(ptr.add(32));
+            let b2 = read_le64(ptr.add(40));
+            let a3 = read_le64(ptr.add(48));
+            let b3 = read_le64(ptr.add(56));
+            l0 = lane_step(l0, K[4], a0, b0);
+            l1 = lane_step(l1, K[5], a1, b1);
+            l2 = lane_step(l2, K[6], a2, b2);
+            l3 = lane_step(l3, K[7], a3, b3);
+            let c0 = read_le64(ptr.add(64));
+            let d0 = read_le64(ptr.add(72));
+            let c1 = read_le64(ptr.add(80));
+            let d1 = read_le64(ptr.add(88));
+            let c2 = read_le64(ptr.add(96));
+            let d2 = read_le64(ptr.add(104));
+            let c3 = read_le64(ptr.add(112));
+            let d3 = read_le64(ptr.add(120));
+            l0 = lane_step(l0, K[4], c0, d0);
+            l1 = lane_step(l1, K[5], c1, d1);
+            l2 = lane_step(l2, K[6], c2, d2);
+            l3 = lane_step(l3, K[7], c3, d3);
+            ptr = ptr.add(128);
+        }
+        i += 2;
+    }
+    if i < full {
+        // SAFETY: `ptr..ptr+64` is inside `bytes`.
         unsafe {
             let a0 = read_le64(ptr);
             let b0 = read_le64(ptr.add(8));
@@ -737,7 +774,6 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
             l1 = lane_step(l1, K[5], a1, b1);
             l2 = lane_step(l2, K[6], a2, b2);
             l3 = lane_step(l3, K[7], a3, b3);
-            ptr = ptr.add(64);
         }
     }
     let rest = &bytes[full * 64..];

@@ -116,7 +116,7 @@ impl Shard {
 }
 
 /// The pages of a part of the journal ([`Notes`]): pieces of
-/// `1 << SHARD_SHIFT` pages (64 MiB), every [`SHARDS`]th piece in one part.
+/// `1 << SHARD_SHIFT` pages (4 MiB), every [`SHARDS`]th piece in one part.
 const SHARD_SHIFT: u32 = 10;
 /// The parts: a bit each in a `u64` ([`shards_of`]).
 const SHARDS: usize = 64;
@@ -412,6 +412,28 @@ impl Held<'_> {
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
     let j = journal();
     pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
+}
+
+/// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
+pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
+    // Widen so clearing a run ending at bit 16 is an ordinary shift.
+    let mut remaining = u32::from(parts);
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let first = remaining.trailing_zeros();
+        let shifted = remaining >> first;
+        let end = if shifted & 2 == 0 {
+            remaining &= remaining - 1;
+            first + 1
+        } else {
+            let end = first + shifted.trailing_ones();
+            remaining &= u32::MAX << end;
+            end
+        };
+        Some((first as usize, end as usize))
+    })
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -909,10 +931,11 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    pieces.sort_unstable();
+    pieces.dedup();
     if pieces.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if journal().kept {
@@ -1369,9 +1392,19 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
     let pages = |&(start, end): &(usize, usize)| (start / PAGE, end.div_ceil(PAGE));
     let mut pieces: Vec<(usize, usize)> = merged.iter().filter(usable).map(pages).collect();
     pieces.sort_unstable();
+    pieces.dedup();
     // Ranges asked alone are the refreshes' (not the textures'), as in `ask_rest`.
-    let mut own: Vec<(usize, usize)> = ranges.iter().filter(usable).map(pages).collect();
-    own.sort_unstable();
+    // When `merged` and `ranges` are the exact same slice (always true from
+    // `ask_once`), skip the redundant second filter+sort pass.
+    let same = std::ptr::eq(merged.as_ptr(), ranges.as_ptr()) && merged.len() == ranges.len();
+    let own: Vec<(usize, usize)> = if same {
+        Vec::new()
+    } else {
+        let mut v: Vec<(usize, usize)> = ranges.iter().filter(usable).map(pages).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
     const CHUNK: usize = (16 << 20) / PAGE;
     enum Task {
         Run(std::ops::Range<usize>),
@@ -1412,7 +1445,7 @@ fn ask_one_wave(merged: &[(usize, usize)], ranges: &[(usize, usize)]) {
         }
         if k - i >= 2 {
             tasks.push(Task::Run(i..k));
-        } else if own.binary_search(&pieces[i]).is_ok() && !singles.iter().any(|&(a, b)| a <= first && last <= b) {
+        } else if (same || own.binary_search(&pieces[i]).is_ok()) && !singles.iter().any(|&(a, b)| a <= first && last <= b) {
             singles.push((first, last));
             let mut p = first;
             while p < last {
@@ -1925,12 +1958,8 @@ impl Tracked {
         let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (&(page, last), &parts) in new.iter().zip(&parts) {
-            let mut parts = if last == 0 { WHOLE } else { parts };
-            while parts != 0 {
-                let first = parts.trailing_zeros() as usize;
-                let past = first + (!(parts >> first)).trailing_zeros() as usize;
-                parts &= if past >= PARTS { 0 } else { u16::MAX << past };
-                let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past.min(PARTS) * KERNEL_PAGE).min(to));
+            for (first, past) in part_runs(if last == 0 { WHOLE } else { parts }) {
+                let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past * KERNEL_PAGE).min(to));
                 if start >= end {
                     continue;
                 }
@@ -3894,9 +3923,14 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     here
 }
 
-/// Gives write access back to `blocks`, guarded ones.
+/// Gives write access back to `blocks`, guarded ones, coalescing contiguous
+/// runs into a single `VirtualProtect` syscall when all pages share normal
+/// read-only/read-write protection.
 fn unguard(g: &Guards, blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if blocks.is_empty() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -3906,7 +3940,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let unguard_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -3919,11 +3953,45 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    let mut i = 0;
+    while i < blocks.len() {
+        let from = blocks[i];
+        let mut to = from + 1;
+        let mut j = i + 1;
+        while j < blocks.len() && blocks[j] == to {
+            to += 1;
+            j += 1;
+        }
+        if to - from == 1 {
+            unguard_one(from);
+        } else {
+            let mut old = 0;
+            // SAFETY: contiguous blocks we made read-only.
+            let ok = unsafe {
+                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READWRITE, &mut old) != 0
+            };
+            if ok && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                for block in from..to {
+                    PROTECTED.clear(block);
+                }
+            } else {
+                if ok {
+                    // Mixed or unexpected protection: restore the first page's
+                    // reported old protection and handle block-by-block.
+                    unsafe {
+                        VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old);
+                    }
+                }
+                for block in from..to {
+                    unguard_one(block);
+                }
+            }
+        }
+        i = j;
     }
     #[cfg(feature = "diagnostics")]
-    if !blocks.is_empty() {
-        tally(8, started.elapsed().as_nanos() as u64);
-    }
+    tally(8, started.elapsed().as_nanos() as u64);
 }
 
 /// Opens guarded (and aliased) blocks in `[first, last)` while holding `GUARDS`

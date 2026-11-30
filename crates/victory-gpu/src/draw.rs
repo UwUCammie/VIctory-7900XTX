@@ -41,6 +41,9 @@ struct TableGroup {
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
+    /// Pre-filtered non-CBV entries for `fresh_tables` hits (avoids scanning
+    /// CBVs on every repeated draw bind).
+    non_cbv_entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
@@ -64,6 +67,7 @@ impl TablePlan {
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
+                non_cbv_entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
@@ -80,6 +84,9 @@ impl TablePlan {
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
+            if u.kind != ResourceType::Cbv {
+                group.non_cbv_entries.push(u);
+            }
         }
         let mut has_cbv = [false; 256];
         for group in &mut groups {
@@ -702,6 +709,30 @@ impl State {
         self.root_uav_slots.clear();
         self.tables_gone = true;
     }
+
+    /// Detaches this list's dynamic slot runs and kept resources into caller
+    /// batch buffers so a multi-flight landing can null, retire, and release
+    /// every list's slots in one `CopyDescriptors` call and one lock hold.
+    pub(crate) fn take_tables_done(
+        &mut self,
+        dynamic_out: &mut Vec<(usize, u32, u32)>,
+        kept_out: &mut Vec<ID3D12Resource>,
+    ) {
+        if self.tables_gone && self.dynamic.is_empty() {
+            return;
+        }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        dynamic_out.append(&mut self.dynamic);
+        kept_out.append(&mut self.kept_dynamic);
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
 }
 
 /// An experiment on the title's scissor rectangles (`VICTORY_SCISSOR_TEST=full`):
@@ -857,13 +888,20 @@ fn sweep_per_heap() -> bool {
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    // Reused per-copy span map (avoids reallocating a 4096-entry map every frame).
+    spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges::default(),
+            spans: Default::default(),
+            unwatched: Default::default(),
+        }
     }
 }
 
@@ -1166,7 +1204,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, spans, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let mut slots = if all {
@@ -1256,12 +1294,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        crate::host::ByCopy::with_capacity_and_hasher(4096, Default::default());
+    spans.clear();
+    if spans.capacity() < 4096 {
+        spans.reserve(4096 - spans.capacity());
+    }
     let mut views = 0u32;
+    let mut in_place_kept: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if shadow.in_place() {
+            if !in_place_kept.iter().any(|(k, _)| *k == key) {
+                in_place_kept.push((key, shadow.clone()));
+            }
+            continue;
+        }
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
@@ -1279,10 +1326,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
     let span_count = spans.len();
-    let mut found = Vec::with_capacity(span_count);
+    let mut found = Vec::with_capacity(span_count + in_place_kept.len());
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::new();
-        for (shadow, from, to) in spans.into_values() {
+        for (_, (shadow, from, to)) in spans.drain() {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1298,10 +1345,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         *unwatched = next_unwatched;
     } else {
-        for (shadow, from, to) in spans.into_values() {
+        for (_, (shadow, from, to)) in spans.drain() {
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         }
+    }
+    for (_, shadow) in in_place_kept {
+        found.push((shadow, 0, 0));
     }
     drop(kept);
     #[cfg(feature = "diagnostics")]
@@ -2329,10 +2379,11 @@ impl State {
                 // not on 16 bytes got a null view at first: the
                 // builder's counters are at such addresses.)
                 let bias = offset & 15;
-                host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                host.raw_uav_at_unkept(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                self.kept_dynamic.push(s.buffer.clone());
                 ready(*a, s);
             } else {
-                host.null_raw_uav_at(index);
+                host.null_raw_uav_at_unkept(index);
             }
             self.root_uav_slots
                 .insert(key, (index, shadow.map(|(_, s)| s)));
@@ -2394,9 +2445,11 @@ impl State {
                         // From the 16 bytes below; the shader adds the
                         // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                         let bias = offset & 15;
-                        host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                        host.raw_at_unkept(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                        self.kept_dynamic.push(s.buffer.clone());
                     } else if offset.is_multiple_of(16) {
-                        host.raw_at(index, &s.buffer, offset, s.left(*a));
+                        host.raw_at_unkept(index, &s.buffer, offset, s.left(*a));
+                        self.kept_dynamic.push(s.buffer.clone());
                     } else {
                         // Raw views start on 16 bytes; one from the
                         // aligned start would shift every read.
@@ -2404,11 +2457,11 @@ impl State {
                             address = format_args!("{a:#x}"),
                             "a root SRV not on 16 bytes reads zeros"
                         );
-                        host.null_raw_at(index);
+                        host.null_raw_at_unkept(index);
                     }
                     s.refresh(list, *a, s.left(*a));
                 }
-                None => host.null_raw_at(index),
+                None => host.null_raw_at_unkept(index),
             }
             self.root_srv_slots
                 .insert(key, (index, shadow.map(|(_, s)| s)));
@@ -3999,7 +4052,6 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -4087,7 +4139,7 @@ impl State {
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 let recording = self.recording;
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for u in &group.non_cbv_entries {
                     let k = u.table_offset_dwords / 8;
                     if (k as usize) < cached_words.len() && u.table_offset_dwords % 8 == 0 {
                         let w = cached_words[k as usize];
@@ -4194,7 +4246,6 @@ impl State {
                     unsafe { (handle as *const [u32; 3]).read_unaligned() }
                 };
                 if words[0] != crate::descriptor::VIEW_TAG {
-                    host.dynamic_word_raw(index, 0);
                     host.make_null(index);
                     if used.is_some() {
                         once!(slot, "a table entry without a view");
@@ -4263,7 +4314,8 @@ impl State {
                 };
                 match view {
                     Some(View::Constant(address, size)) => {
-                        host.dynamic_word_raw(index, 0);
+                        // Fresh dynamic slots start with zero stride/kind word
+                        // (cleared in `null_dynamic_many` before release).
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -4324,7 +4376,6 @@ impl State {
                         }
                     }
                     None => {
-                        host.dynamic_word_raw(index, 0);
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -5196,10 +5247,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
-            if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
-                && t.flags() & 0x7 == 0
-            {
+            if !aliased && crate::resource::is_title_written_texture(*resource as This) {
                 // (A texture the title writes: no target, depth or unordered
                 // access, `crate::texture::title_written`.)
                 // Of a texture the title placed, the levels the view shows.

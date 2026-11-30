@@ -207,8 +207,19 @@ impl Detached {
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` (64 submissions)
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
+    #[allow(dead_code)]
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+    }
+
+    /// Moves this list's completed dynamic descriptor slots and kept resources
+    /// into landing-wide batch buffers for a single coalesced null + release.
+    pub(crate) fn take_tables_done(
+        &mut self,
+        dynamic_out: &mut Vec<(usize, u32, u32)>,
+        kept_out: &mut Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    ) {
+        self._state.take_tables_done(dynamic_out, kept_out);
     }
 }
 

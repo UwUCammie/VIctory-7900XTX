@@ -52,9 +52,24 @@ pub(crate) fn in_place_on() -> bool {
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A table's constant buffer of `size` bytes was given in place.
+/// Accumulated per-thread and flushed every 256 calls to avoid cross-core
+/// cache-line bouncing on `STATS` across the 8+ thin recording threads.
 pub(crate) fn in_place(size: u32) {
-    STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(u64::from(size), Relaxed);
+    thread_local! {
+        static LOCAL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    LOCAL.with(|cell| {
+        let (count, bytes) = cell.get();
+        let next_count = count + 1;
+        let next_bytes = bytes + u64::from(size);
+        if next_count >= 256 {
+            STATS[0].fetch_add(next_count, Relaxed);
+            STATS[1].fetch_add(next_bytes, Relaxed);
+            cell.set((0, 0));
+        } else {
+            cell.set((next_count, next_bytes));
+        }
+    });
 }
 
 /// A table's constant buffer was copied as before: `aligned` false when it

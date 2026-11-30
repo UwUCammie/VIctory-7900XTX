@@ -725,21 +725,47 @@ pub(crate) fn bury_lag() -> u64 {
     })
 }
 
+/// Background dropper for retired host objects so `victory-relay` does not
+/// block dropping thousands of COM `ID3D12Resource` references per frame.
+fn bury_sender() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        match std::thread::Builder::new().name("victory-bury".into()).spawn(move || {
+            while let Ok(batch) = rx.recv() {
+                drop(batch);
+            }
+        }) {
+            Ok(_) => Some(tx),
+            Err(_) => None,
+        }
+    })
+    .as_ref()
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    let mut ready = Vec::new();
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
-        };
-        drop(done);
+        let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n == 0 {
+            continue;
+        }
+        ready.extend(retired.drain(..n));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    if let Some(tx) = bury_sender() {
+        if tx.send(ready).is_err() {
+            // Channel closed at shutdown; drop inline.
+        }
+    } else {
+        drop(ready);
     }
 }
 
@@ -5618,6 +5644,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut all_dynamic: Vec<(usize, u32, u32)> = Vec::new();
+        let mut all_kept: Vec<ID3D12Resource> = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -5633,7 +5661,7 @@ impl Host {
                         own.landed();
                     }
                     for detached in &mut flight.lists {
-                        detached.release_tables();
+                        detached.take_tables_done(&mut all_dynamic, &mut all_kept);
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -5647,6 +5675,16 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if !all_dynamic.is_empty() {
+            crate::descriptor::null_dynamic_many(&all_dynamic);
+        }
+        if !all_kept.is_empty() {
+            retire_resource_vec(all_kept);
+        }
+        if !all_dynamic.is_empty() {
+            crate::descriptor::release_dynamic_many(&all_dynamic);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -6093,6 +6131,8 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            let mut all_dynamic: Vec<(usize, u32, u32)> = Vec::new();
+            let mut all_kept: Vec<ID3D12Resource> = Vec::new();
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
@@ -6104,13 +6144,22 @@ impl Host {
                             self.card_done(card);
                         }
                         for detached in &mut flight.lists {
-                            detached.release_tables();
+                            detached.take_tables_done(&mut all_dynamic, &mut all_kept);
                         }
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
                 }
+            }
+            if !all_dynamic.is_empty() {
+                crate::descriptor::null_dynamic_many(&all_dynamic);
+            }
+            if !all_kept.is_empty() {
+                retire_resource_vec(all_kept);
+            }
+            if !all_dynamic.is_empty() {
+                crate::descriptor::release_dynamic_many(&all_dynamic);
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
@@ -6316,28 +6365,18 @@ impl Host {
             } else {
                 SUBMIT_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
-                    scratch.ask_spans.clear();
                     scratch.stale_places.clear();
-                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(128);
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(256);
                     let scanning = std::time::Instant::now();
                     for list in runs {
                         let mut deferred = list.deferred();
                         let summary = deferred.ensure_summary();
                         for (shadow, from, to) in &summary.refresh_spans {
-                            let key = std::sync::Arc::as_ptr(shadow) as usize;
                             if shadow.asked_ahead() {
-                                match scratch.ask_spans.get(&key) {
-                                    Some(&i) => {
-                                        let span = &mut ranges[i];
-                                        *span = (span.0.min(*from), span.1.max(*to));
-                                    }
-                                    None => {
-                                        scratch.ask_spans.insert(key, ranges.len());
-                                        ranges.push((*from, *to));
-                                    }
-                                }
+                                ranges.push((*from, *to));
                             }
                             if behind && shadow.writes_pending() {
+                                let key = std::sync::Arc::as_ptr(shadow) as usize;
                                 match scratch.stale_places.get(&key) {
                                     Some(&i) => {
                                         let s = &mut stale_candidates[i];
@@ -7119,9 +7158,20 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let mut steps = Vec::with_capacity(found.len());
+        for (shadow, from, to) in found {
+            if shadow.in_place() {
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                if deferred.kept_in_place_set.insert(key) {
+                    deferred.kept_in_place.push(shadow);
+                }
+            } else {
+                steps.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
+            }
+        }
+        if !steps.is_empty() {
+            deferred.copies.splice(at..at, steps);
+        }
     }
 
     /// Returns this list's prelude to [`PRELUDES`] (or drops it past [`PRELUDES_KEPT`]).
@@ -8738,7 +8788,6 @@ mod wide_refresh_tests {
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct SubmitScratch {
-    ask_spans: ByCopy<usize>,
     stale_places: ByCopy<usize>,
     front_at: ByCopy<usize>,
     front_given: Vec<u32>,
@@ -9411,8 +9460,11 @@ impl Batch {
             return;
         }
         // Multi-list submissions: fold `front_copies` directly using TLS scratch
-        // buffers (`front_at`, `front_given`) to avoid per-submission HashMap rehashes.
-        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(128);
+        // buffers (`front_at`, `front_given`). Check `nothing_new_with` under one
+        // shared `JOURNAL` read guard per list before cloning `Arc<Shadow>` so the
+        // ~90% clean spans avoid atomic `Arc::clone` / `Arc::drop` traffic on
+        // `victory-submit` and never enter `wide_each`.
+        let mut raw_spans: Vec<(usize, Option<std::sync::Arc<crate::shadow::Shadow>>, usize, usize)> = Vec::with_capacity(128);
         SUBMIT_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let SubmitScratch { front_at: at, front_given: given, .. } = &mut *scratch;
@@ -9432,15 +9484,39 @@ impl Batch {
                         }
                     }
                 }
-                for (shadow, from, to, written) in &summary.front_copies {
+                if summary.front_copies.is_empty() {
+                    continue;
+                }
+                let jr = crate::watch::journal_reader();
+                let fc = &summary.front_copies;
+                for (idx, (shadow, from, to, written)) in fc.iter().enumerate() {
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some((next_shadow, _, _, _)) = fc.get(idx + 2) {
+                        // SAFETY: valid `Arc<Shadow>` pointer; prefetch is a hint.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                std::sync::Arc::as_ptr(next_shadow).cast::<i8>(),
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
                     let key = std::sync::Arc::as_ptr(shadow) as usize;
                     let i = *at.entry(key).or_insert_with(|| {
-                        spans.push((shadow.clone(), usize::MAX, 0));
+                        raw_spans.push((key, None, usize::MAX, 0));
                         given.push(0);
-                        spans.len() - 1
+                        raw_spans.len() - 1
                     });
                     if given[i] != part && *from < *to {
-                        (spans[i].1, spans[i].2) = (spans[i].1.min(*from), spans[i].2.max(*to));
+                        let slot = &mut raw_spans[i];
+                        let new_from = slot.2.min(*from);
+                        let new_to = slot.3.max(*to);
+                        if new_from != slot.2 || new_to != slot.3 {
+                            slot.2 = new_from;
+                            slot.3 = new_to;
+                            if slot.1.is_none() && shadow.nothing_new_with(new_from, new_to - new_from, &jr) != Some(true) {
+                                slot.1 = Some(shadow.clone());
+                            }
+                        }
                     }
                     if *written {
                         given[i] = part;
@@ -9449,7 +9525,37 @@ impl Batch {
             }
         });
         planning.next("refreshes in front: the spans");
-        spans.retain(|s| s.1 < s.2);
+        self.ahead.reserve(raw_spans.len());
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut pre_clean = 0u64;
+        for (key, shadow, from, to) in raw_spans {
+            if from < to {
+                self.ahead.insert(key, (from, to));
+                match shadow {
+                    Some(s) => spans.push((s, from, to)),
+                    None => {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            pre_clean += 1;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if pre_clean > 0 {
+            FLUSHES[1].fetch_add(pre_clean, Ordering::Relaxed);
+            FLUSHES[2].fetch_add(pre_clean, Ordering::Relaxed);
+        }
+        if spans.is_empty() && due.is_empty() {
+            self.front = true;
+            self.front_clean = true;
+            #[cfg(feature = "diagnostics")]
+            FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+            planning.end();
+            return;
+        }
         self.refresh_spans(spans, due, planning);
     }
 
@@ -9476,12 +9582,10 @@ impl Batch {
             Self::update(shadow, *from, *to);
         }
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2]
-            .map(|i| PREPARING[i].load(Ordering::Relaxed))
-            .iter()
-            .zip(before)
-            .map(|(now, was)| now.saturating_sub(was))
-            .collect::<Vec<_>>();
+        let summed = [
+            PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]),
+            PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]),
+        ];
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
@@ -9518,7 +9622,7 @@ impl Batch {
         // when every span is unchanged.
         const FEW: usize = 256;
         let mut spans = spans;
-        let small_inline = due.is_empty() && spans.len() <= 32;
+        let small_inline = due.is_empty() && spans.len() <= 64;
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = !small_inline && (spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
         if !many {
@@ -9559,7 +9663,7 @@ impl Batch {
         // 24b), where theirs are grouped by copy and ours are single ranges:
         // at least 64 jobs while there are spans for them, so that a short
         // flush still spreads over the threads.
-        let span_chunk = if span_chunked() { (spans.len() / 64).clamp(1, 32) } else { 1 };
+        let span_chunk = if span_chunked() { (spans.len() / 16).clamp(8, 32) } else { 1 };
         let span_chunks = spans.len().div_ceil(span_chunk);
         crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
@@ -9616,7 +9720,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        let summed = [
+            PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]),
+            PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]),
+        ];
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
@@ -10380,6 +10487,13 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("VICTORY_FRAME_TRACE").is_some_and(|value| value == "1")) {
+            static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+            let now = std::time::Instant::now();
+            let origin = FIRST.get_or_init(|| now);
+            tracing::info!(target: "victory_bench", since_first_us = now.duration_since(*origin).as_micros() as u64, "accepted present");
+        }
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
