@@ -3374,6 +3374,12 @@ impl Shadow {
         matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
     }
 
+    /// Whether its memory is view memory guarded by [`crate::watch`]
+    /// ([`crate::watch::guard_ahead`] batches these ahead of refreshes).
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
