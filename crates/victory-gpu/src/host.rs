@@ -6423,14 +6423,18 @@ impl Host {
         // while each `Shadow`'s hot cache line is already in L1, reusing TLS maps.
         if crate::watch::once() {
             let mut stale_candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            let ranges = if runs.len() == 1 {
+            let (ranges, guarded_ranges) = if runs.len() == 1 {
                 let scanning = std::time::Instant::now();
                 let mut deferred = runs[0].deferred();
                 let summary = deferred.ensure_summary();
                 let mut ranges = Vec::with_capacity(summary.refresh_spans.len());
+                let mut guarded = Vec::new();
                 for (shadow, from, to) in &summary.refresh_spans {
                     if shadow.asked_ahead() {
                         ranges.push((*from, *to));
+                    }
+                    if shadow.guarded_copy() {
+                        guarded.push((*from, *to));
                     }
                     if behind && shadow.writes_pending() {
                         stale_candidates.push((shadow.clone(), *from, *to));
@@ -6439,12 +6443,13 @@ impl Host {
                 if behind {
                     UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                ranges
+                (ranges, guarded)
             } else {
                 SUBMIT_SCRATCH.with(|cell| {
                     let mut scratch = cell.borrow_mut();
                     scratch.stale_places.clear();
                     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(256);
+                    let mut guarded: Vec<(usize, usize)> = Vec::new();
                     let scanning = std::time::Instant::now();
                     for list in runs {
                         let mut deferred = list.deferred();
@@ -6452,6 +6457,9 @@ impl Host {
                         for (shadow, from, to) in &summary.refresh_spans {
                             if shadow.asked_ahead() {
                                 ranges.push((*from, *to));
+                            }
+                            if shadow.guarded_copy() {
+                                guarded.push((*from, *to));
                             }
                             if behind && shadow.writes_pending() {
                                 let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -6471,13 +6479,14 @@ impl Host {
                     if behind {
                         UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
-                    ranges
+                    (ranges, guarded)
                 })
             };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&ranges);
+            crate::watch::guard_ahead(&guarded_ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
