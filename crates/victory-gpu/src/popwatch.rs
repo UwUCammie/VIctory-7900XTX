@@ -10,6 +10,9 @@
 //!   have moved them, while the neighbours' blocks there are found in each
 //!   other (a blip while the camera moves).
 //!
+//! With `VICTORY_AB`, counted per phase (whichever switches it changes), and
+//! only for three frames in a row of the same phase.
+//!
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
 //! blips (at most 200 times) are saved there, 640 wide; with
 //! `VICTORY_POP_ALL=1` every frame's is.
@@ -69,7 +72,8 @@ struct Job {
     flown: u64,
     ms: u64,
     causes: [u64; 4],
-    phase: usize,
+    /// The `VICTORY_AB` phase's bits when it was sent (`crate::ab::bits`).
+    phase: u32,
     /// `crate::list::totals` when the frame was presented.
     counts: [u64; 3],
 }
@@ -201,8 +205,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
+        phase: crate::ab::bits(),
         counts: crate::list::totals(),
     };
     let _ = to.send(job);
@@ -224,7 +227,7 @@ struct Picture {
     frame: u64,
     ms: u64,
     causes: [u64; 4],
-    phase: usize,
+    phase: u32,
     counts: [u64; 3],
     rgb: Vec<u8>,
     half: Vec<[i16; 3]>,
@@ -317,7 +320,8 @@ fn save(p: &mut Picture) {
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
     let mut last: VecDeque<Picture> = VecDeque::new();
-    let mut seen: [Seen; 4] = Default::default();
+    // Per phase of `VICTORY_AB` (its bits: whatever switches it changes).
+    let mut seen: std::collections::BTreeMap<u32, Seen> = Default::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
     while let Ok(job) = from.recv() {
@@ -372,7 +376,14 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if let [first, before, now, after] = last.make_contiguous() {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
-            let side = &mut seen[now.phase];
+            // Three frames of one phase only: a switch changing between them
+            // may change the picture itself.
+            let mut aside = Seen::default();
+            let side = if before.phase == now.phase && after.phase == now.phase {
+                seen.entry(now.phase).or_default()
+            } else {
+                &mut aside
+            };
             side.frames += 1;
             side.blips += blips as u64;
             side.blip_frames += u64::from(blips > 0);
@@ -384,9 +395,10 @@ fn watch(from: &mpsc::Receiver<Job>) {
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s (A/B bits {}): {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
                     now.frame,
-                    now.ms as f64 / 1e3
+                    now.ms as f64 / 1e3,
+                    now.phase
                 );
             }
             if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
@@ -398,11 +410,10 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
-            for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
+            for (n, s) in seen.iter().filter(|(_, s)| s.frames > 0) {
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
+                    "pop watch, since the start, A/B bits {n} on {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
+                    crate::ab::named(*n).unwrap_or_else(|| "(no VICTORY_AB)".into()),
                     s.frames,
                     s.blip_frames,
                     s.blips,

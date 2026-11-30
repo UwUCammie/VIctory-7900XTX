@@ -44,6 +44,20 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
+/// The bits of the phase under way (0 without `VICTORY_AB`).
+pub(crate) fn bits() -> u32 {
+    BITS.load(Relaxed)
+}
+
+/// The switches on in a phase of these `bits`, e.g. `[VICTORY_A]`, `[]`
+/// for none; `None` without `VICTORY_AB`.
+pub(crate) fn named(bits: u32) -> Option<String> {
+    let asked = asked()?;
+    let on: Vec<&str> =
+        asked.switches.iter().enumerate().filter(|(n, _)| bits >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    Some(format!("[{}]", on.join(" ")))
+}
+
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,
