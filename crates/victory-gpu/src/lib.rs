@@ -35,6 +35,11 @@ mod wc;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(feature = "mimalloc")]
+mod heap;
+#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

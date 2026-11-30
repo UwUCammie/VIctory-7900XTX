@@ -129,6 +129,36 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
+const DEFAULT_HASH_EVERY: u64 = 8;
+#[cfg(feature = "diagnostics")]
+const AB_HASH_EVERY: u64 = 64;
+
+fn parse_hash_every(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_HASH_EVERY)
+}
+
+/// How many frames between blind-write hash checks of a guarded texture
+/// (`VICTORY_TEXTURE_HASH_EVERY=<n>`, default 8; values < 1 fall back to 8).
+/// With `VICTORY_AB=<s>,VICTORY_TEXTURE_HASH_EVERY`: on-phases use the
+/// configured value (or 64 if unset/8), off-phases use 8.
+fn hash_every() -> u64 {
+    static CONFIGURED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let configured = *CONFIGURED.get_or_init(|| {
+        parse_hash_every(std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().as_deref())
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_HASH_EVERY") {
+        return if on {
+            if configured != DEFAULT_HASH_EVERY { configured } else { AB_HASH_EVERY }
+        } else {
+            DEFAULT_HASH_EVERY
+        };
+    }
+    configured
+}
+
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
 unsafe impl Send for Staging {}
@@ -1360,8 +1390,9 @@ impl Staging {
         // is noted, a mapping is announced by the runtime. While neither
         // happened the texture is as it was. What the guard cannot see (a
         // write to the same pages through another view) is still found by
-        // the hash, which is taken every eighth frame only, by the
-        // texture's address, so the textures take turns.
+        // the hash, which is taken every `hash_every()` frames only (8 by
+        // default; `VICTORY_TEXTURE_HASH_EVERY=<n>`), by the texture's
+        // address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
@@ -1370,13 +1401,13 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            let every = hash_every();
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -2522,5 +2553,16 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn parse_hash_every_handles_defaults_and_bounds() {
+        assert_eq!(super::parse_hash_every(None), super::DEFAULT_HASH_EVERY);
+        assert_eq!(super::parse_hash_every(Some("")), super::DEFAULT_HASH_EVERY);
+        assert_eq!(super::parse_hash_every(Some("0")), super::DEFAULT_HASH_EVERY);
+        assert_eq!(super::parse_hash_every(Some("abc")), super::DEFAULT_HASH_EVERY);
+        assert_eq!(super::parse_hash_every(Some(" 32 ")), 32);
+        assert_eq!(super::parse_hash_every(Some("64")), 64);
+        assert_eq!(super::parse_hash_every(Some("1")), 1);
     }
 }
