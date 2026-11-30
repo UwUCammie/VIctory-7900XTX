@@ -1,4 +1,4 @@
-# VIctory on an RX 7900 XTX
+# VIctory on AMD Radeon, on Linux (Proton/Wine)
 
 ## Playability report: Linux, branch `linux-wine` (2026-11-28)
 
