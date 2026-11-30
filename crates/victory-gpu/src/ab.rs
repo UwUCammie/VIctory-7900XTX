@@ -5,6 +5,10 @@
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more.
+//! `VICTORY_AB_FIRST=<n>`: the phases are numbered from n, not 0 (1 with
+//! one switch: it is on first), for a second run in the other order; the
+//! first phase's switches are set before the first present, without a call
+//! of `presented`'s `change`, so this is for switches read by [`pick`].
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -23,7 +27,14 @@ fn parse(text: &str) -> Option<Asked> {
 
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
-    ASKED.get_or_init(|| parse(&std::env::var("VICTORY_AB").ok()?)).as_ref()
+    ASKED
+        .get_or_init(|| {
+            let asked = parse(&std::env::var("VICTORY_AB").ok()?)?;
+            // The first phase's switches (`VICTORY_AB_FIRST`).
+            BITS.store((first() % (1 << asked.switches.len())) as u32, Relaxed);
+            Some(asked)
+        })
+        .as_ref()
 }
 
 /// The switches that are on now, a bit each.
@@ -42,6 +53,12 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// The number of the first phase (`VICTORY_AB_FIRST`, else 0).
+fn first() -> u64 {
+    static FIRST: OnceLock<u64> = OnceLock::new();
+    *FIRST.get_or_init(|| std::env::var("VICTORY_AB_FIRST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// The bits of the phase under way (0 without `VICTORY_AB`).
@@ -90,9 +107,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
     let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let p = phase.get_or_insert_with(|| Phase {
         started: now,
-        number: 0,
+        number: first(),
         began: now,
         last: now,
         drawn,
@@ -104,11 +122,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.draws += drawn.saturating_sub(p.drawn);
     }
     (p.last, p.drawn) = (now, drawn);
-    let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
+    let number = first() + ((now - p.started).as_secs_f64() / asked.seconds) as u64;
     if number == p.number {
         return;
     }
-    let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();

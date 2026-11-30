@@ -14,8 +14,9 @@
 //! only for three frames in a row of the same phase.
 //!
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
-//! blips (at most 200 times) are saved there, 640 wide; with
-//! `VICTORY_POP_ALL=1` every frame's is.
+//! blips, lone blocks or steps (at most 200 times; `VICTORY_POP_SAVE=blips`:
+//! blips only) are saved there, 640 wide; with `VICTORY_POP_ALL=1` every
+//! frame's is.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -319,6 +320,10 @@ fn save(p: &mut Picture) {
 
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
+    // `VICTORY_POP_SAVE=blips`: pictures saved around blips only, not lone
+    // blocks or steps (in a walk through town lone blocks are in most
+    // frames, and the 200 sets go in seconds).
+    let blips_only = std::env::var_os("VICTORY_POP_SAVE").is_some_and(|v| v == "blips");
     let mut last: VecDeque<Picture> = VecDeque::new();
     // Per phase of `VICTORY_AB` (its bits: whatever switches it changes).
     let mut seen: std::collections::BTreeMap<u32, Seen> = Default::default();
@@ -401,7 +406,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
                     now.phase
                 );
             }
-            if (blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 2)) && sets < 200 {
+            if (blips > 0 || !blips_only && (lone.len() > 1 || steps.is_some_and(|s| s > 2))) && sets < 200 {
                 sets += 1;
                 save(before);
                 save(now);
