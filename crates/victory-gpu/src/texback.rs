@@ -79,6 +79,9 @@ struct Ticket {
 struct Tracking {
     tickets: Vec<Weak<Ticket>>,
     landed: Landed,
+    /// Reused tiling buffer so water/texture readbacks avoid allocating and
+    /// zero-filling up to 512 KiB per readback on the relay thread.
+    scratch: Vec<u8>,
 }
 
 static TRACKED: LazyLock<Mutex<Tracking>> = LazyLock::new(Mutex::default);
@@ -343,9 +346,25 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    let mips = back.layout.desc.mips;
+    let elem = back.layout.desc.element_bytes as usize;
+    let full_cover = back.layout.size as usize == size && {
+        let mut covered = 0usize;
+        for Subresource { index, .. } in &back.subresources {
+            let mip = (*index % mips) as usize;
+            if let Some(m) = back.layout.mips.get(mip) {
+                covered = covered.saturating_add(m.width as usize * m.height as usize * m.depth as usize * elem);
+            }
+        }
+        covered == size
+    };
+    if tracked.scratch.len() < size {
+        tracked.scratch.resize(size, 0);
+    }
+    let tiled = &mut tracked.scratch[..size];
+    // Keep title bytes the subresources do not cover; when all subresources
+    // cover every byte of the allocation, tiling overwrites `tiled` completely.
+    if !full_cover && !crate::host::read_into(at as *const u8, tiled) {
         return;
     }
     let Some(buffer) = back.buffer.as_ref() else {
@@ -358,7 +377,6 @@ pub(crate) fn land(back: &Back) {
             return;
         }
     }
-    let mips = back.layout.desc.mips;
     for Subresource { index, footprint, rows } in &back.subresources {
         let (mip, slice) = (index % mips, index / mips);
         let f = footprint.Footprint;
@@ -367,7 +385,7 @@ pub(crate) fn land(back: &Back) {
         let len = depth_pitch * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, depth_pitch) {
+        if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, depth_pitch) {
             TILE_WARNING.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
             unsafe { buffer.Unmap(0, None) };

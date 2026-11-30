@@ -184,7 +184,10 @@ pub(crate) struct HostHeap {
     /// True only if a dynamic slot (`index >= count`) has ever stored a resource
     /// in `kept`/`kept_raw` outside `TABLE_BATCH`, avoiding 16 MB `kept_raw`
     /// cache-line reads on the hot `TABLE_BATCH` path.
-    has_dynamic_kept: std::sync::atomic::AtomicBool,
+    /// Number of dynamic slots (`index >= count`) currently holding an entry
+    /// in `self.kept` (from unbatched fallback calls). When 0, batched dynamic
+    /// writes skip probing `self.kept_raw[index]` completely.
+    dynamic_kept_count: std::sync::atomic::AtomicUsize,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<DynamicSlots>,
@@ -1780,7 +1783,7 @@ impl HostHeap {
             kept_raw: (0..count + extra)
                 .map(|_| std::sync::atomic::AtomicUsize::new(0))
                 .collect(),
-            has_dynamic_kept: std::sync::atomic::AtomicBool::new(false),
+            dynamic_kept_count: std::sync::atomic::AtomicUsize::new(0),
             next: Mutex::new(DynamicSlots::new(extra as usize)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2101,31 +2104,46 @@ impl HostHeap {
         self.free.load(std::sync::atomic::Ordering::Relaxed) < self.dynamic.saturating_mul(5) / 8
     }
 
-    /// Writes the word of the table of element strides for the dynamic slot
-    /// `index`, which holds `view` of a table made afresh: shaders ask it
-    /// whether a typed view in a table is of an integer format
+    /// Writes the word of the table of element strides for a freshly allocated
+    /// dynamic slot `index`, which holds `view` of a table made afresh: shaders
+    /// ask it whether a typed view in a table is of an integer format
     /// (`victory_shader::emit::VIEW_INTEGER`).
     pub(crate) fn dynamic_word(&self, index: u32, view: Option<&View>) {
         let word = view.and_then(view_stride).unwrap_or(0) | view.map_or(0, view_kind);
         self.dynamic_word_raw(index, word);
     }
 
-    /// Writes a precomputed stride/kind word for dynamic slot `index`, skipping
-    /// redundant PCIe WC volatile writes when the slot already holds zero.
+    /// Writes a precomputed stride/kind word for a freshly allocated dynamic
+    /// slot `index`. Because [`HostHeap::null_dynamic_many`] clears non-zero
+    /// dynamic stride words and their bitmap bits before slots are released,
+    /// `word == 0` is a no-op with zero atomic or PCIe WC traffic.
     #[inline]
     pub(crate) fn dynamic_word_raw(&self, index: u32, word: u32) {
+        if word == 0 {
+            return;
+        }
         if let Some((_, _, data)) = &self.strides
             && index >= self.count
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            if word != 0 {
-                self.strides_nonzero.put(index);
-                // SAFETY: inside the mapping; the slot is this caller's until
-                // its flight has landed.
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
-            } else if self.strides_nonzero.remove(index) {
-                // SAFETY: slot previously held a non-zero word; zero it.
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+            // SAFETY: inside the mapping; the slot is this caller's until
+            // its flight has landed.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            let w = (index as usize) >> 6;
+            if let Some(word_ref) = self.strides_nonzero.0.get(w) {
+                let bit = 1u64 << (index & 63);
+                let batched = TABLE_BATCH.with(|b| {
+                    let mut b = b.borrow_mut();
+                    if b.on {
+                        b.set_twin(word_ref as *const std::sync::atomic::AtomicU64, bit);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !batched {
+                    word_ref.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+                }
             }
         }
     }
@@ -3203,6 +3221,7 @@ impl HostHeap {
         let Some(host) = host() else { return };
         let Some((null_tex, null_buf, run_cap)) = null_runs() else { return };
         struct NullScratch {
+            runs: Vec<(u32, u32)>,
             to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
             to_sizes: Vec<u32>,
             from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
@@ -3211,6 +3230,7 @@ impl HostHeap {
         thread_local! {
             static SCRATCH: std::cell::RefCell<NullScratch> = const {
                 std::cell::RefCell::new(NullScratch {
+                    runs: Vec::new(),
                     to_starts: Vec::new(),
                     to_sizes: Vec::new(),
                     from_starts: Vec::new(),
@@ -3220,6 +3240,7 @@ impl HostHeap {
         }
         SCRATCH.with(|cell| {
             let mut s = cell.borrow_mut();
+            s.runs.clear();
             s.to_starts.clear();
             s.to_sizes.clear();
             s.from_starts.clear();
@@ -3229,20 +3250,67 @@ impl HostHeap {
                 if first < self.count || first >= limit || n == 0 {
                     continue;
                 }
-                let n = n.min(limit - first);
+                let end = first + n.min(limit - first);
+                s.runs.push((first, end));
+            }
+            if s.runs.is_empty() {
+                return;
+            }
+            // Sort and coalesce contiguous/overlapping dynamic ranges so
+            // `CopyDescriptors` and bitmap clears operate on large runs instead
+            // of thousands of individual 8-16 slot tables.
+            s.runs.sort_unstable();
+            let mut merged = 0usize;
+            for i in 1..s.runs.len() {
+                let (a, b) = s.runs[i];
+                if a <= s.runs[merged].1 {
+                    s.runs[merged].1 = s.runs[merged].1.max(b);
+                } else {
+                    merged += 1;
+                    s.runs[merged] = (a, b);
+                }
+            }
+            s.runs.truncate(merged + 1);
+            let clear_kept = self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0;
+            let NullScratch { runs, to_starts, to_sizes, from_starts, from_sizes } = &mut *s;
+            let mut twin_run: Option<(u32, u32)> = None;
+            let flush_twin_run = |twin_run: &mut Option<(u32, u32)>,
+                                  to_starts: &mut Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                                  to_sizes: &mut Vec<u32>,
+                                  from_starts: &mut Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+                                  from_sizes: &mut Vec<u32>| {
+                if let Some((mut pos, mut left)) = twin_run.take() {
+                    while left > 0 {
+                        let chunk = left.min(run_cap);
+                        to_starts.push(self.cpu(self.raw + pos));
+                        to_sizes.push(chunk);
+                        from_starts.push(null_buf);
+                        from_sizes.push(chunk);
+                        pos += chunk;
+                        left -= chunk;
+                    }
+                }
+            };
+            for &(first, end) in runs.iter() {
                 let mut pos = first;
-                let mut left = n;
+                let mut left = end - first;
                 while left > 0 {
                     let chunk = left.min(run_cap);
-                    s.to_starts.push(self.cpu(pos));
-                    s.to_sizes.push(chunk);
-                    s.from_starts.push(null_tex);
-                    s.from_sizes.push(chunk);
+                    to_starts.push(self.cpu(pos));
+                    to_sizes.push(chunk);
+                    from_starts.push(null_tex);
+                    from_sizes.push(chunk);
                     pos += chunk;
                     left -= chunk;
                 }
+                if clear_kept {
+                    for idx in first..end {
+                        if self.kept_raw.get(idx as usize).is_some_and(|raw| raw.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+                            self.clear_dynamic_kept_slot(idx);
+                        }
+                    }
+                }
                 if !self.twins.is_empty() && self.raw > 0 {
-                    let end = first + n;
                     let mut w = (first as usize) >> 6;
                     let last_w = ((end - 1) as usize) >> 6;
                     while w <= last_w && w < self.twins.len() {
@@ -3254,7 +3322,7 @@ impl HostHeap {
                             w += 1;
                             continue;
                         }
-                        let mut bits = self.twins[w].fetch_and(!mask, std::sync::atomic::Ordering::Relaxed) & mask;
+                        let mut bits = self.twins[w].fetch_and(!mask, std::sync::atomic::Ordering::AcqRel) & mask;
                         while bits != 0 {
                             let b0 = bits.trailing_zeros();
                             let shifted = bits >> b0;
@@ -3262,26 +3330,58 @@ impl HostHeap {
                             let run_mask = if run == 64 { u64::MAX } else { ((1u64 << run) - 1) << b0 };
                             bits &= !run_mask;
                             let idx = (w as u32) * 64 + b0;
-                            s.to_starts.push(self.cpu(self.raw + idx));
-                            s.to_sizes.push(run);
-                            s.from_starts.push(null_buf);
-                            s.from_sizes.push(run);
+                            match twin_run {
+                                Some((start, len)) if start + len == idx => {
+                                    twin_run = Some((start, len + run));
+                                }
+                                _ => {
+                                    flush_twin_run(&mut twin_run, to_starts, to_sizes, from_starts, from_sizes);
+                                    twin_run = Some((idx, run));
+                                }
+                            }
                         }
                         w += 1;
                     }
                 }
+                if let Some((_, _, data)) = &self.strides {
+                    let s_end = end.min(victory_shader::emit::SLOT_STRIDES_COUNT);
+                    if first < s_end {
+                        let mut w = (first as usize) >> 6;
+                        let last_w = ((s_end - 1) as usize) >> 6;
+                        while w <= last_w && w < self.strides_nonzero.0.len() {
+                            let lo = if w == ((first as usize) >> 6) { (first as usize) & 63 } else { 0 };
+                            let hi = if w == last_w { (((s_end - 1) as usize) & 63) + 1 } else { 64 };
+                            let width = hi - lo;
+                            let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+                            if (self.strides_nonzero.0[w].load(std::sync::atomic::Ordering::Relaxed) & mask) != 0 {
+                                let mut bits =
+                                    self.strides_nonzero.0[w].fetch_and(!mask, std::sync::atomic::Ordering::AcqRel) & mask;
+                                let base = (*data) as *mut u32;
+                                while bits != 0 {
+                                    let b = bits.trailing_zeros();
+                                    bits &= bits - 1;
+                                    let idx = (w as u32) * 64 + b;
+                                    // SAFETY: inside the mapping; dynamic slot is still reserved until release_dynamic_many.
+                                    unsafe { base.add(idx as usize).write_volatile(0) };
+                                }
+                            }
+                            w += 1;
+                        }
+                    }
+                }
             }
-            if !s.to_starts.is_empty() {
+            flush_twin_run(&mut twin_run, to_starts, to_sizes, from_starts, from_sizes);
+            if !to_starts.is_empty() {
                 // SAFETY: reserved dynamic slots in our shader-visible view heap
                 // and pre-initialized static null descriptors; equal counts.
                 unsafe {
                     host.device.CopyDescriptors(
-                        s.to_starts.len() as u32,
-                        s.to_starts.as_ptr(),
-                        Some(s.to_sizes.as_ptr()),
-                        s.from_starts.len() as u32,
-                        s.from_starts.as_ptr(),
-                        Some(s.from_sizes.as_ptr()),
+                        to_starts.len() as u32,
+                        to_starts.as_ptr(),
+                        Some(to_sizes.as_ptr()),
+                        from_starts.len() as u32,
+                        from_starts.as_ptr(),
+                        Some(from_sizes.as_ptr()),
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     );
                 }
@@ -3356,6 +3456,7 @@ impl HostHeap {
                 if !keep {
                     views.index.clear();
                     views.entries.clear();
+                    views.fast.fill((0, u32::MAX));
                     views.cleared_frame = frame;
                     views.buf_gen = buf_gen;
                     views.tex_gen = tex_gen;
@@ -3363,7 +3464,18 @@ impl HostHeap {
             }
             let twins = self.has_twins(index);
             let key = list_view_key(words);
-            let entry_idx = if let Some(&entry_idx) = views.index.get(&key) {
+            let fslot = ListViews::fast_slot(key);
+            let cached_idx = {
+                let (fk, fi) = views.fast[fslot];
+                if fi != u32::MAX && fk == key {
+                    Some(fi)
+                } else {
+                    views.index.get(&key).copied().inspect(|&fi| {
+                        views.fast[fslot] = (key, fi);
+                    })
+                }
+            };
+            let entry_idx = if let Some(entry_idx) = cached_idx {
                 let entry = &mut views.entries[entry_idx as usize];
                 if entry.recording != recording {
                     if !super::record_alive(words) {
@@ -3410,6 +3522,7 @@ impl HostHeap {
                 let entry_idx = views.entries.len() as u32;
                 views.entries.push(ListView { recording, view, at, twin, kept, listed });
                 views.index.insert(key, entry_idx);
+                views.fast[fslot] = (key, entry_idx);
                 entry_idx as usize
             };
             let made = &views.entries[entry_idx];
@@ -3428,6 +3541,7 @@ impl HostHeap {
                     b.copies.push((main_dst, main_src));
                     if has_twin {
                         b.copies.push((twin_dst, twin_src));
+                        b.set_twin(&self.twins[(index >> 6) as usize], 1u64 << (index & 63));
                     }
                     if dynamic_slot {
                         b.keep_dynamic_ref(made.kept.as_ref());
@@ -3445,13 +3559,11 @@ impl HostHeap {
                         written.store(now, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                if has_twin {
-                    self.twin_set(index);
-                } else {
+                if !has_twin {
                     self.clear_twin(index);
                 }
                 if dynamic_slot {
-                    if self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed) {
+                    if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                         self.clear_dynamic_kept_slot(index);
                     }
                 } else {
@@ -3515,7 +3627,7 @@ impl HostHeap {
         self.clear_twin(index);
         if batched
             && index >= self.count
-            && !self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed)
+            && self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) == 0
         {
             return;
         }
@@ -3596,6 +3708,7 @@ impl HostHeap {
                 slot.take()
             };
             if let Some(old) = old {
+                self.dynamic_kept_count.fetch_sub(1, Release);
                 retire(old);
             }
         }
@@ -3613,18 +3726,8 @@ impl HostHeap {
         if index >= self.count
             && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_ref(resource))
         {
-            if self.has_dynamic_kept.load(Relaxed)
-                && self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
-                && let Some(slot) = self.kept.get(index as usize)
-            {
-                let old = {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    self.kept_raw[index as usize].store(0, Release);
-                    slot.take()
-                };
-                if let Some(old) = old {
-                    retire(old);
-                }
+            if self.dynamic_kept_count.load(Relaxed) != 0 {
+                self.clear_dynamic_kept_slot(index);
             }
             return;
         }
@@ -3635,9 +3738,6 @@ impl HostHeap {
         if self.kept_raw[index as usize].load(Acquire) == want {
             return;
         }
-        if index >= self.count && want != 0 {
-            self.has_dynamic_kept.store(true, Release);
-        }
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().map_or(0, |r| Interface::as_raw(r) as usize) == want {
@@ -3646,6 +3746,17 @@ impl HostHeap {
             }
             let prev = std::mem::replace(&mut *slot, resource.cloned());
             self.kept_raw[index as usize].store(want, Release);
+            if index >= self.count {
+                match (prev.is_some(), want != 0) {
+                    (false, true) => {
+                        self.dynamic_kept_count.fetch_add(1, Release);
+                    }
+                    (true, false) => {
+                        self.dynamic_kept_count.fetch_sub(1, Release);
+                    }
+                    _ => {}
+                }
+            }
             prev
         };
         if let Some(old) = old {
@@ -3660,18 +3771,8 @@ impl HostHeap {
         if index >= self.count
             && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_owned(&mut resource))
         {
-            if self.has_dynamic_kept.load(Relaxed)
-                && self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
-                && let Some(slot) = self.kept.get(index as usize)
-            {
-                let old = {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    self.kept_raw[index as usize].store(0, Release);
-                    slot.take()
-                };
-                if let Some(old) = old {
-                    retire(old);
-                }
+            if self.dynamic_kept_count.load(Relaxed) != 0 {
+                self.clear_dynamic_kept_slot(index);
             }
             return;
         }
@@ -3682,9 +3783,6 @@ impl HostHeap {
         if self.kept_raw[index as usize].load(Acquire) == want {
             return;
         }
-        if index >= self.count && want != 0 {
-            self.has_dynamic_kept.store(true, Release);
-        }
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
@@ -3694,6 +3792,17 @@ impl HostHeap {
             }
             let prev = std::mem::replace(&mut *slot, resource);
             self.kept_raw[index as usize].store(want, Release);
+            if index >= self.count {
+                match (prev.is_some(), want != 0) {
+                    (false, true) => {
+                        self.dynamic_kept_count.fetch_add(1, Release);
+                    }
+                    (true, false) => {
+                        self.dynamic_kept_count.fetch_sub(1, Release);
+                    }
+                    _ => {}
+                }
+            }
             prev
         };
         // A running submission may still read the old resource through
@@ -3709,10 +3818,9 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
-    /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
-    /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    /// of `buffer` from byte `offset` (a multiple of 16) without locking
+    /// `self.kept[index]`; the caller keeps `buffer` alive until GPU completion.
+    pub(crate) fn raw_at_unkept(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3734,25 +3842,39 @@ impl HostHeap {
                 .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
         };
         self.put(index);
-        // (Bound by its handle, not read by index.)
         self.clear_twin(index);
+        if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.clear_dynamic_kept_slot(index);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_unkept(index, buffer, offset, len);
         self.keep(index, Some(buffer.clone()));
     }
 
-    /// Makes slot `index` (a dynamic one) a raw buffer view that reads
-    /// zeros.
-    pub(crate) fn null_raw_at(&self, index: u32) {
+    /// Makes slot `index` (a dynamic one) a raw buffer view that reads zeros
+    /// without locking `self.kept[index]`.
+    pub(crate) fn null_raw_at_unkept(&self, index: u32) {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
+        if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.clear_dynamic_kept_slot(index);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn null_raw_at(&self, index: u32) {
+        self.null_raw_at_unkept(index);
         self.keep(index, None);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
-    /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
-    /// root UAV with a size, whose accesses past it do nothing instead of
-    /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    /// `len` bytes of `buffer` from byte `offset` (a multiple of 16) without
+    /// locking `self.kept[index]`; the caller keeps `buffer` alive until GPU completion.
+    pub(crate) fn raw_uav_at_unkept(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -3779,12 +3901,14 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.clear_dynamic_kept_slot(index);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
-    /// nothing: reads give zeros, writes are dropped.
-    pub(crate) fn null_raw_uav_at(&self, index: u32) {
+    /// nothing without locking `self.kept[index]`.
+    pub(crate) fn null_raw_uav_at_unkept(&self, index: u32) {
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -3808,7 +3932,9 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            self.clear_dynamic_kept_slot(index);
+        }
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3921,7 +4047,9 @@ impl HostHeap {
         size: u32,
     ) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
+        if !self.has_twins(index) {
+            return false;
+        }
         let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
             return false;
         };
@@ -3966,8 +4094,25 @@ impl HostHeap {
                     written.store(now, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            self.twin_set(index);
+            let batched = TABLE_BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                if !b.on {
+                    return false;
+                }
+                b.set_twin(&self.twins[(index >> 6) as usize], 1u64 << (index & 63));
+                b.keep_dynamic_ref(Some(buffer));
+                true
+            });
+            if batched {
+                if self.dynamic_kept_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    self.clear_dynamic_kept_slot(index);
+                }
+            } else {
+                self.twin_set(index);
+                self.keep_ref(index, Some(buffer));
+            }
         } else {
+            let Some(twin) = self.twin(index) else { return false };
             // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
             // zero location makes a null constant buffer view).
             unsafe {
@@ -3976,8 +4121,8 @@ impl HostHeap {
                 host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
             }
             self.twin_made(index, true);
+            self.keep_ref(index, Some(buffer));
         }
-        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -7342,7 +7487,7 @@ struct ListView {
     listed: Listed,
 }
 
-const NULL_RUN: u32 = 256;
+const NULL_RUN: u32 = 4096;
 
 struct NullDescs {
     start: usize,
@@ -7418,6 +7563,10 @@ pub(crate) fn table_batch() -> bool {
 struct TableBatch {
     on: bool,
     copies: Vec<(usize, usize)>,
+    /// Coalesced `(word_ptr, bitmask)` twin bitmap updates flushed once per
+    /// 64-slot word in `copies_flush` to avoid per-slot `lock or` cache-line
+    /// bouncing across recording threads.
+    twin_sets: Vec<(*const std::sync::atomic::AtomicU64, u64)>,
     retired: Vec<ID3D12Resource>,
     kept_dynamic: Vec<ID3D12Resource>,
     /// Recording id that `kept_seen` belongs to (resets on recording change so
@@ -7435,6 +7584,7 @@ impl Default for TableBatch {
         Self {
             on: false,
             copies: Vec::new(),
+            twin_sets: Vec::new(),
             retired: Vec::new(),
             kept_dynamic: Vec::new(),
             kept_recording: 0,
@@ -7454,6 +7604,17 @@ impl TableBatch {
             self.copies.push((to, from));
         }
         self.on
+    }
+
+    #[inline]
+    fn set_twin(&mut self, word: *const std::sync::atomic::AtomicU64, bit: u64) {
+        if let Some(last) = self.twin_sets.last_mut()
+            && last.0 == word
+        {
+            last.1 |= bit;
+        } else {
+            self.twin_sets.push((word, bit));
+        }
     }
 
     #[inline]
@@ -7578,12 +7739,13 @@ fn fill_ranges(
 }
 
 fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
-    let (mut copies, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
+    let (mut copies, mut twin_sets, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
             b.on = false;
             (
                 std::mem::take(&mut b.copies),
+                std::mem::take(&mut b.twin_sets),
                 std::mem::take(&mut b.retired),
                 std::mem::take(&mut b.kept_dynamic),
                 std::mem::take(&mut b.to_starts),
@@ -7592,6 +7754,13 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
                 std::mem::take(&mut b.from_sizes),
             )
         });
+    for (word, mask) in twin_sets.drain(..) {
+        // SAFETY: `TableBatchGuard` is scoped inside `State::tables` while the
+        // `HostHeap` owning `self.twins` / `self.strides_nonzero` is borrowed and live.
+        unsafe {
+            (&*word).fetch_or(mask, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
     if !kept_dynamic.is_empty() {
         if let Some(out) = keep_out {
             out.append(&mut kept_dynamic);
@@ -7636,6 +7805,9 @@ fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
         let mut b = b.borrow_mut();
         if b.copies.capacity() < copies.capacity() {
             b.copies = copies;
+        }
+        if b.twin_sets.capacity() < twin_sets.capacity() {
+            b.twin_sets = twin_sets;
         }
         if b.retired.capacity() < retired.capacity() {
             b.retired = retired;
@@ -7695,6 +7867,9 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
+    /// 1024-entry L1 direct-mapped front cache (`u32::MAX` = empty, 16 KiB) in
+    /// front of `index` so repeated table views resolve without hash probes.
+    fast: [(u64, u32); 1024],
     /// Compact key -> entry index map so hash table probes stay in L1 cache.
     index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<ListView>,
@@ -7703,6 +7878,11 @@ struct ListViews {
 impl ListViews {
     /// 16,384 CPU-only descriptor slots (8,192 SRV/UAV views + raw twins).
     const SLOTS: u32 = 16_384;
+
+    #[inline(always)]
+    fn fast_slot(key: u64) -> usize {
+        (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7726,6 +7906,7 @@ impl ListViews {
                 heap,
                 step,
                 start,
+                fast: [(0, u32::MAX); 1024],
                 index: Default::default(),
                 entries: Vec::new(),
             })
@@ -7767,10 +7948,16 @@ pub(crate) fn with_listed_view_by_words<R>(recording: u64, words: [u32; 3], f: i
     if recording == 0 || words[0] != super::VIEW_TAG {
         return None;
     }
+    let key = list_view_key(words);
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        let &idx = views.index.get(&list_view_key(words))?;
+        let (fk, fi) = views.fast[ListViews::fast_slot(key)];
+        let idx = if fi != u32::MAX && fk == key {
+            fi
+        } else {
+            *views.index.get(&key)?
+        };
         let entry = views.entries.get(idx as usize)?;
         (entry.recording == recording).then(|| f(&entry.view))
     })

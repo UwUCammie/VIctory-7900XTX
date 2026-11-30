@@ -3003,8 +3003,8 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            for (first, past) in crate::watch::part_runs(parts) {
+                let (a, b) = ((page * PAGE + first * PART).max(from), (page * PAGE + past * PART).min(to));
                 if a >= b {
                     continue;
                 }
@@ -5579,7 +5579,7 @@ impl FoundRangesCache {
 
     #[inline]
     fn promote(&mut self, pos: usize) {
-        if pos > 0 {
+        if pos >= 2 {
             self.keys.swap(pos, pos - 1);
             self.vals.swap(pos, pos - 1);
         }

@@ -1118,14 +1118,14 @@ pub(crate) fn ready(
             let base = heap.dynamic(COPIES + 1)?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
+                heap.null_raw_uav_at_unkept(base + n);
             }
             (base, 0)
         }
     };
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        heap.raw_uav_at_unkept(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever

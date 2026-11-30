@@ -2685,6 +2685,27 @@ pub(crate) fn is_resource(this: This) -> bool {
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
 
+/// Whether `this` has a host texture copy whose D3D12 resource flags have none
+/// of the render-target / depth / UAV bits set (a title-written texture).
+/// Reads `pinned_host` without touching the `Arc` refcount to avoid cross-core
+/// cache-line bouncing across thin recording threads.
+#[cfg(windows)]
+pub(crate) fn is_title_written_texture(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    let ptr = r.host.pinned_host.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `!fills` textures never replace or evict `r.host.made` until `Resource::drop`.
+        return (unsafe { (*ptr).flags() } & 0x7) == 0;
+    }
+    hosted_copy(this, true).is_some_and(|t| t.flags() & 0x7 == 0)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
