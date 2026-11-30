@@ -145,9 +145,10 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
-    /// them are not null.
+    /// them are not null (1 bit per slot: 128 KiB instead of 1 MiB).
     raw: u32,
-    twins: Vec<std::sync::atomic::AtomicBool>,
+    twins_count: u32,
+    twins: Vec<std::sync::atomic::AtomicU64>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
     written: Vec<std::sync::atomic::AtomicU32>,
@@ -180,6 +181,10 @@ pub(crate) struct HostHeap {
     /// `None`), updated with `Release` under the slot's mutex so unchanged
     /// slots skip acquiring the mutex on hot recording paths.
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// True only if a dynamic slot (`index >= count`) has ever stored a resource
+    /// in `kept`/`kept_raw` outside `TABLE_BATCH`, avoiding 16 MB `kept_raw`
+    /// cache-line reads on the hot `TABLE_BATCH` path.
+    has_dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<DynamicSlots>,
@@ -1465,7 +1470,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
-            let made = host.twins.get(index as usize).map(|t| t.load(Relaxed));
+            let made = host.has_twins(index).then(|| host.twin_get(index));
             text.push_str(&format!(", its raw twin (made {made:?})"));
         }
         if let Some(at) = host.written.get(slot as usize) {
@@ -1758,7 +1763,10 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             raw,
-            twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            twins_count: if raw == 0 { 0 } else { count + extra },
+            twins: (0..if raw == 0 { 0 } else { (count + extra) as usize }.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -1772,6 +1780,7 @@ impl HostHeap {
             kept_raw: (0..count + extra)
                 .map(|_| std::sync::atomic::AtomicUsize::new(0))
                 .collect(),
+            has_dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             next: Mutex::new(DynamicSlots::new(extra as usize)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1884,6 +1893,8 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// Compact `u64` bitset allocator for a view heap's dynamic descriptor slots.
 struct DynamicSlots {
     cursor: u32,
+    cursors: [u32; 8],
+    owners: [u32; 8],
     len: usize,
     /// Bit `i` is 1 when dynamic slot `i` is taken; padding bits `>= len` are
     /// kept set so word-level scans never allocate past `len`.
@@ -1896,7 +1907,14 @@ impl DynamicSlots {
         if !len.is_multiple_of(64) {
             *bits.last_mut().unwrap() = !0u64 << (len & 63);
         }
-        Self { cursor: 0, len, bits }
+        let cursors = std::array::from_fn(|i| {
+            if len >= 4096 {
+                (((i * len) / 8) & !511) as u32
+            } else {
+                0
+            }
+        });
+        Self { cursor: 0, cursors, owners: [0; 8], len, bits }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1996,6 +2014,36 @@ impl DynamicSlots {
         self.cursor = ((first + n) % end) as u32;
         Some(first)
     }
+
+    /// Per-thread sharded allocation: spreads concurrent worker threads across
+    /// 8 distant regions of the dynamic ring to prevent cross-thread false
+    /// sharing on `twins`, `strides_nonzero`, and `strides` cache lines.
+    /// The first thread to allocate on a heap claims shard 0 (cursor 0),
+    /// keeping single-threaded allocation contiguous from the start.
+    fn take_shard(&mut self, n: usize, tid: u32) -> Option<usize> {
+        if self.len < 4096 {
+            return self.take(n);
+        }
+        let s = self
+            .owners
+            .iter()
+            .position(|&o| o == tid)
+            .unwrap_or_else(|| {
+                if let Some(empty) = self.owners.iter().position(|&o| o == 0) {
+                    self.owners[empty] = tid;
+                    empty
+                } else {
+                    (tid as usize) & 7
+                }
+            });
+        let cursor = self.cursors[s] as usize;
+        let end = self.len;
+        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+        let first = self.find_in(cursor, end, n).or_else(|| self.find_in(0, second_end, n))?;
+        self.set_range(first, first + n);
+        self.cursors[s] = ((first + n) % end) as u32;
+        Some(first)
+    }
 }
 
 impl HostHeap {
@@ -2012,7 +2060,15 @@ impl HostHeap {
         let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let found = if enough { slots.take(n as usize) } else { None };
+        let found = if enough {
+            static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            thread_local! {
+                static TID: u32 = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            slots.take_shard(n as usize, TID.with(|&id| id))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
@@ -3096,6 +3152,104 @@ impl HostHeap {
         }
     }
 
+    /// Overwrites released dynamic descriptor slots (and any active raw twins)
+    /// with null descriptors in one batched `CopyDescriptors` call, while the
+    /// slots are still reserved in `DynamicSlots` and before their kept
+    /// resources are retired. Prevents out-of-bounds or stale dynamic-indexed
+    /// reads from faulting on freed/swept GPUVM allocations.
+    pub(crate) fn null_dynamic_many(&self, entries: &[(u32, u32)]) {
+        if self.sampler || entries.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let Some((null_tex, null_buf, run_cap)) = null_runs() else { return };
+        struct NullScratch {
+            to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+            to_sizes: Vec<u32>,
+            from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+            from_sizes: Vec<u32>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<NullScratch> = const {
+                std::cell::RefCell::new(NullScratch {
+                    to_starts: Vec::new(),
+                    to_sizes: Vec::new(),
+                    from_starts: Vec::new(),
+                    from_sizes: Vec::new(),
+                })
+            };
+        }
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.to_starts.clear();
+            s.to_sizes.clear();
+            s.from_starts.clear();
+            s.from_sizes.clear();
+            let limit = self.count + self.dynamic;
+            for &(first, n) in entries {
+                if first < self.count || first >= limit || n == 0 {
+                    continue;
+                }
+                let n = n.min(limit - first);
+                let mut pos = first;
+                let mut left = n;
+                while left > 0 {
+                    let chunk = left.min(run_cap);
+                    s.to_starts.push(self.cpu(pos));
+                    s.to_sizes.push(chunk);
+                    s.from_starts.push(null_tex);
+                    s.from_sizes.push(chunk);
+                    pos += chunk;
+                    left -= chunk;
+                }
+                if !self.twins.is_empty() && self.raw > 0 {
+                    let end = first + n;
+                    let mut w = (first as usize) >> 6;
+                    let last_w = ((end - 1) as usize) >> 6;
+                    while w <= last_w && w < self.twins.len() {
+                        let lo = if w == ((first as usize) >> 6) { (first as usize) & 63 } else { 0 };
+                        let hi = if w == last_w { (((end - 1) as usize) & 63) + 1 } else { 64 };
+                        let width = hi - lo;
+                        let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+                        if (self.twins[w].load(std::sync::atomic::Ordering::Relaxed) & mask) == 0 {
+                            w += 1;
+                            continue;
+                        }
+                        let mut bits = self.twins[w].fetch_and(!mask, std::sync::atomic::Ordering::Relaxed) & mask;
+                        while bits != 0 {
+                            let b0 = bits.trailing_zeros();
+                            let shifted = bits >> b0;
+                            let run = shifted.trailing_ones();
+                            let run_mask = if run == 64 { u64::MAX } else { ((1u64 << run) - 1) << b0 };
+                            bits &= !run_mask;
+                            let idx = (w as u32) * 64 + b0;
+                            s.to_starts.push(self.cpu(self.raw + idx));
+                            s.to_sizes.push(run);
+                            s.from_starts.push(null_buf);
+                            s.from_sizes.push(run);
+                        }
+                        w += 1;
+                    }
+                }
+            }
+            if !s.to_starts.is_empty() {
+                // SAFETY: reserved dynamic slots in our shader-visible view heap
+                // and pre-initialized static null descriptors; equal counts.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        s.to_starts.len() as u32,
+                        s.to_starts.as_ptr(),
+                        Some(s.to_sizes.as_ptr()),
+                        s.from_starts.len() as u32,
+                        s.from_starts.as_ptr(),
+                        Some(s.from_sizes.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        });
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned). The lists give theirs back in runs ([`HostHeap::release_many`]);
     /// this is the single run's, for the tests.
@@ -3132,16 +3286,24 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        if self.sampler {
-            return None;
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> MakeListed {
+        if self.sampler || words[0] != super::VIEW_TAG {
+            return MakeListed::Empty;
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                let Some(lv) = ListViews::new() else {
+                    return match super::view_at(words[1], words[2]) {
+                        Some(v) => MakeListed::NotCached(v),
+                        None => MakeListed::Empty,
+                    };
+                };
+                *views = Some(lv);
             }
-            let views = views.as_mut()?;
+            let Some(views) = views.as_mut() else {
+                return MakeListed::Empty;
+            };
             if views.recording != recording {
                 views.recording = recording;
                 let frame = crate::frame::current();
@@ -3160,13 +3322,13 @@ impl HostHeap {
                     views.tex_gen = tex_gen;
                 }
             }
-            let twins = self.twins.get(index as usize).is_some();
+            let twins = self.has_twins(index);
             let key = list_view_key(words);
             let entry_idx = if let Some(&entry_idx) = views.index.get(&key) {
                 let entry = &mut views.entries[entry_idx as usize];
                 if entry.recording != recording {
                     if !super::record_alive(words) {
-                        return None;
+                        return MakeListed::Empty;
                     }
                     entry.recording = recording;
                     entry.listed.ready = (0, 0, false);
@@ -3174,22 +3336,30 @@ impl HostHeap {
                 }
                 entry_idx as usize
             } else {
-                let view = super::view_at(words[1], words[2])?;
+                let Some(view) = super::view_at(words[1], words[2]) else {
+                    return MakeListed::Empty;
+                };
                 let at = 2 * views.entries.len() as u32;
-                // (A constant buffer's bytes are copied for each draw; a texture
-                // still waiting for its host copy gets a neutral stand-in and
-                // must not be cached across recordings.)
+                // Transient per-draw ring-buffer CBVs are handled directly on the
+                // dynamic slot via `constant_raw_at_known` without polluting
+                // `ListViews`. Return the already-read `View` so callers skip a
+                // second `view_at` slab lookup.
                 let waiting_tex = match &view {
+                    View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) if d[1] == 1 => {
+                        false
+                    }
                     View::Shader(r, _) | View::Unordered(r, _, _) => {
                         crate::resource::host_waits(*r as crate::object::This)
                     }
                     _ => false,
                 };
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || waiting_tex {
-                    return None;
+                    return MakeListed::NotCached(view);
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                    return MakeListed::NotCached(view);
+                };
                 let word = view_stride(&view).unwrap_or(0) | view_kind(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3204,15 +3374,61 @@ impl HostHeap {
                 entry_idx as usize
             };
             let made = &views.entries[entry_idx];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            let main_dst = self.cpu(index).ptr;
+            let main_src = views.slot(made.at).ptr;
+            let has_twin = made.twin && twins;
+            let twin_dst = if has_twin { self.cpu(self.raw + index).ptr } else { 0 };
+            let twin_src = if has_twin { views.slot(made.at + 1).ptr } else { 0 };
+            let dynamic_slot = index >= self.count;
+            let batched = !self.sampler
+                && TABLE_BATCH.with(|b| {
+                    let mut b = b.borrow_mut();
+                    if !b.on {
+                        return false;
+                    }
+                    b.copies.push((main_dst, main_src));
+                    if has_twin {
+                        b.copies.push((twin_dst, twin_src));
+                    }
+                    if dynamic_slot {
+                        b.keep_dynamic_ref(made.kept.as_ref());
+                    }
+                    true
+                });
+            if batched {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let now = crate::host::coarse_ms() as u32;
+                    if let Some(written) = self.written.get(index as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if has_twin && let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if has_twin {
+                    self.twin_set(index);
+                } else {
+                    self.clear_twin(index);
+                }
+                if dynamic_slot {
+                    if self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.clear_dynamic_kept_slot(index);
+                    }
+                } else {
+                    self.keep_ref(index, made.kept.as_ref());
+                }
             } else {
-                self.clear_twin(index);
+                self.copy_from(index, views.slot(made.at));
+                if has_twin {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.twin_set(index);
+                } else {
+                    self.clear_twin(index);
+                }
+                self.keep_ref(index, made.kept.as_ref());
             }
-            self.keep_ref(index, made.kept.as_ref());
-            Some(made.listed)
+            MakeListed::Cached(entry_idx as u32, made.listed)
         })
     }
 
@@ -3237,19 +3453,72 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else if let Some(from) = null_desc(0) {
-            self.copy_from(index, from);
+            self.clear_twin(index);
+            self.keep(index, None);
+            return;
+        }
+        let mut batched = false;
+        if let Some(from) = null_desc(0) {
+            let dst = self.cpu(index).ptr;
+            batched = TABLE_BATCH.with(|b| b.borrow_mut().copy(dst, from.ptr));
+            if batched {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                self.copy_from(index, from);
+            }
         } else {
             null_view(self.at(index));
             self.put(index);
         }
         self.clear_twin(index);
+        if batched
+            && index >= self.count
+            && !self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         self.keep(index, None);
+    }
+
+    #[inline]
+    fn has_twins(&self, index: u32) -> bool {
+        index < self.twins_count
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn twin_get(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        (self.twins[(index >> 6) as usize].load(std::sync::atomic::Ordering::Relaxed) & bit) != 0
+    }
+
+    #[inline]
+    fn twin_set(&self, index: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let word = &self.twins[(index >> 6) as usize];
+        let bit = 1u64 << (index & 63);
+        if (word.load(Relaxed) & bit) == 0 {
+            word.fetch_or(bit, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn twin_clear(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= self.twins_count {
+            return false;
+        }
+        let word = &self.twins[(index >> 6) as usize];
+        let bit = 1u64 << (index & 63);
+        (word.load(Relaxed) & bit) != 0 && (word.fetch_and(!bit, Relaxed) & bit) != 0
     }
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        self.has_twins(index).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
@@ -3258,19 +3527,15 @@ impl HostHeap {
         if !made {
             return self.clear_twin(index);
         }
-        if let Some(shown) = self.twins.get(index as usize) {
+        if self.has_twins(index) {
             self.put_twin(index);
-            shown.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.twin_set(index);
         }
     }
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if let Some(made) = self.twins.get(index as usize)
-            && made.load(Relaxed)
-            && made.swap(false, Relaxed)
-        {
+        if self.twin_clear(index) {
             if let Some(from) = null_desc(1) {
                 self.copy_from(self.raw + index, from);
             } else {
@@ -3280,17 +3545,59 @@ impl HostHeap {
         }
     }
 
+    #[cold]
+    fn clear_dynamic_kept_slot(&self, index: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+            && let Some(slot) = self.kept.get(index as usize)
+        {
+            let old = {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                self.kept_raw[index as usize].store(0, Release);
+                slot.take()
+            };
+            if let Some(old) = old {
+                retire(old);
+            }
+        }
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's), skipping
     /// the slot mutex and COM `AddRef`/`Release` when the kept resource is unchanged.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
+        // Dynamic slots (`index >= self.count`) belong exclusively to the active
+        // command list until GPU completion (`State::tables_done`): keep their
+        // resources in `TABLE_BATCH` -> `State::kept_dynamic` without locking
+        // `self.kept[index]` or pushing into the global `RETIRED` queue.
+        if index >= self.count
+            && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_ref(resource))
+        {
+            if self.has_dynamic_kept.load(Relaxed)
+                && self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+                && let Some(slot) = self.kept.get(index as usize)
+            {
+                let old = {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[index as usize].store(0, Release);
+                    slot.take()
+                };
+                if let Some(old) = old {
+                    retire(old);
+                }
+            }
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let want = resource.map_or(0, |r| Interface::as_raw(r) as usize);
         if self.kept_raw[index as usize].load(Acquire) == want {
             return;
+        }
+        if index >= self.count && want != 0 {
+            self.has_dynamic_kept.store(true, Release);
         }
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3308,15 +3615,36 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+    fn keep(&self, index: u32, mut resource: Option<ID3D12Resource>) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         use windows::core::Interface;
+        if index >= self.count
+            && TABLE_BATCH.with(|b| b.borrow_mut().keep_dynamic_owned(&mut resource))
+        {
+            if self.has_dynamic_kept.load(Relaxed)
+                && self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+                && let Some(slot) = self.kept.get(index as usize)
+            {
+                let old = {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    self.kept_raw[index as usize].store(0, Release);
+                    slot.take()
+                };
+                if let Some(old) = old {
+                    retire(old);
+                }
+            }
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let want = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
         if self.kept_raw[index as usize].load(Acquire) == want {
             return;
+        }
+        if index >= self.count && want != 0 {
+            self.has_dynamic_kept.store(true, Release);
         }
         let old = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3470,15 +3798,26 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
+        let direct = index >= self.count;
+        let dst = if direct { self.cpu(index) } else { self.at(index) };
+        // SAFETY: a slot of our heap; the memory is the caller's. Dynamic slots
+        // (`index >= self.count`) belong exclusively to this unsubmitted list so
+        // writing directly avoids two `CopyDescriptorsSimple` calls per CBV.
         unsafe {
             host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+                .CreateConstantBufferView(Some(&desc), dst)
         };
-        self.put(index);
+        if direct {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            self.put(index);
+        }
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
-        if let Some(twin) = twin {
+        let has_twin = self.has_twins(index) && desc.SizeInBytes > 0;
+        if has_twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3494,13 +3833,28 @@ impl HostHeap {
                     },
                 },
             };
+            let twin_dst = if direct {
+                self.cpu(self.raw + index)
+            } else {
+                self.twin(index).unwrap()
+            };
             // SAFETY: as above, and a slot of our heaps.
-            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_dst) };
+            if direct {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.twin_set(index);
+            } else {
+                self.twin_made(index, true);
+            }
+        } else {
+            self.clear_twin(index);
         }
-        self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3554,14 +3908,36 @@ impl HostHeap {
             SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min(((width - offset) & !255) as u32) } else { 0 },
         };
         let cbv = if cbv.SizeInBytes == 0 { D3D12_CONSTANT_BUFFER_VIEW_DESC::default() } else { cbv };
-        // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
-        // zero location makes a null constant buffer view).
-        unsafe {
-            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-            self.put(index);
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+        if index >= self.count {
+            // Dynamic slot belongs exclusively to this unsubmitted command list:
+            // write CBV + raw SRV twin directly into the heap slots without
+            // staging or two unbatched `CopyDescriptorsSimple` calls per CBV.
+            // SAFETY: slots of our heaps; the ranges lie in the live buffer.
+            unsafe {
+                host.device.CreateConstantBufferView(Some(&cbv), self.cpu(index));
+                host.device.CreateShaderResourceView(buffer, Some(&raw), self.cpu(self.raw + index));
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let now = crate::host::coarse_ms() as u32;
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.twin_set(index);
+        } else {
+            // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
+            // zero location makes a null constant buffer view).
+            unsafe {
+                host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+                self.put(index);
+                host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+            }
+            self.twin_made(index, true);
         }
-        self.twin_made(index, true);
         self.keep_ref(index, Some(buffer));
         true
     }
@@ -4899,6 +5275,14 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Fast-path buffer SRVs (`D3D12_SRV_DIMENSION_BUFFER == 1`) directly
+            // without a wasted `resource::host_copy` lookup.
+            if let Some(d) = desc
+                && d[1] == 1
+            {
+                let (data, len) = crate::resource::buffer_bytes(resource)?;
+                return buffer_srv(data as u64, len, srv_desc(d), at, twin);
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -4988,6 +5372,14 @@ fn make_twinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            // Fast-path buffer UAVs (`D3D12_UAV_DIMENSION_BUFFER == 1`) directly
+            // without a wasted `resource::host_resource` lookup.
+            if let Some(d) = desc
+                && d[1] == 1
+            {
+                let (data, len) = crate::resource::buffer_bytes(resource)?;
+                return buffer_uav(data as u64, len, uav_desc(d), at, twin);
+            }
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
@@ -6911,27 +7303,26 @@ struct ListView {
     listed: Listed,
 }
 
-/// Static non-shader-visible CPU descriptors for null views so [`HostHeap::make_null`]
-/// and [`HostHeap::clear_twin`] copy directly (and batch into [`TABLE_BATCH`]) instead
-/// of calling `CreateShaderResourceView` + `CopyDescriptorsSimple` every time.
-/// Slot 0: null 2D texture SRV (`null_view`). Slot 1: null raw buffer SRV (`null_buffer_view`).
-fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    struct NullDescs {
-        start: usize,
-        step: usize,
-        _heap: ID3D12DescriptorHeap,
-    }
-    // SAFETY: non-shader-visible CPU descriptor heap is read-only after init.
-    unsafe impl Send for NullDescs {}
-    // SAFETY: as above.
-    unsafe impl Sync for NullDescs {}
+const NULL_RUN: u32 = 256;
+
+struct NullDescs {
+    start: usize,
+    step: usize,
+    _heap: ID3D12DescriptorHeap,
+}
+// SAFETY: non-shader-visible CPU descriptor heap is read-only after init.
+unsafe impl Send for NullDescs {}
+// SAFETY: as above.
+unsafe impl Sync for NullDescs {}
+
+fn null_descs() -> Option<&'static NullDescs> {
     static NULLS: std::sync::OnceLock<Option<NullDescs>> = std::sync::OnceLock::new();
-    let nulls = NULLS
+    NULLS
         .get_or_init(|| {
             let host = host()?;
             let desc = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2,
+                NumDescriptors: NULL_RUN * 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 NodeMask: 0,
             };
@@ -6941,14 +7332,36 @@ fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
             let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
             let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
                 as usize;
-            null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start });
-            null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step });
+            for i in 0..NULL_RUN as usize {
+                null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step });
+                null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (NULL_RUN as usize + i) * step });
+            }
             Some(NullDescs { start, step, _heap: heap })
         })
-        .as_ref()?;
+        .as_ref()
+}
+
+/// Static non-shader-visible CPU descriptors for null views so [`HostHeap::make_null`]
+/// and [`HostHeap::clear_twin`] copy directly (and batch into [`TABLE_BATCH`]) instead
+/// of calling `CreateShaderResourceView` + `CopyDescriptorsSimple` every time.
+/// `which == 0`: null 2D texture SRV (`null_view`). `which == 1`: null raw buffer SRV (`null_buffer_view`).
+fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let nulls = null_descs()?;
+    let slot = if which == 0 { 0 } else { NULL_RUN as usize };
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: nulls.start + which as usize * nulls.step,
+        ptr: nulls.start + slot * nulls.step,
     })
+}
+
+/// Contiguous runs of `NULL_RUN` null texture SRVs and `NULL_RUN` null raw
+/// buffer SRVs for batched [`HostHeap::null_dynamic_many`].
+fn null_runs() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, u32)> {
+    let nulls = null_descs()?;
+    Some((
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.start },
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.start + NULL_RUN as usize * nulls.step },
+        NULL_RUN,
+    ))
 }
 
 /// Whether descriptor copies and resource retirements for a fresh dynamic table
@@ -6963,15 +7376,36 @@ pub(crate) fn table_batch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_BATCH").is_none_or(|v| v != "0"))
 }
 
-#[derive(Default)]
 struct TableBatch {
     on: bool,
     copies: Vec<(usize, usize)>,
     retired: Vec<ID3D12Resource>,
+    kept_dynamic: Vec<ID3D12Resource>,
+    /// Recording id that `kept_seen` belongs to (resets on recording change so
+    /// repeated resources across all tables of a command list skip COM `AddRef`).
+    kept_recording: u64,
+    kept_seen: [usize; 64],
     to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     to_sizes: Vec<u32>,
     from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     from_sizes: Vec<u32>,
+}
+
+impl Default for TableBatch {
+    fn default() -> Self {
+        Self {
+            on: false,
+            copies: Vec::new(),
+            retired: Vec::new(),
+            kept_dynamic: Vec::new(),
+            kept_recording: 0,
+            kept_seen: [0; 64],
+            to_starts: Vec::new(),
+            to_sizes: Vec::new(),
+            from_starts: Vec::new(),
+            from_sizes: Vec::new(),
+        }
+    }
 }
 
 impl TableBatch {
@@ -6981,6 +7415,45 @@ impl TableBatch {
             self.copies.push((to, from));
         }
         self.on
+    }
+
+    #[inline]
+    fn seen_or_insert(&mut self, raw: usize) -> bool {
+        let slot = (raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+        if self.kept_seen[slot] == raw {
+            true
+        } else {
+            self.kept_seen[slot] = raw;
+            false
+        }
+    }
+
+    #[inline]
+    fn keep_dynamic_ref(&mut self, resource: Option<&ID3D12Resource>) -> bool {
+        if !self.on {
+            return false;
+        }
+        if let Some(res) = resource {
+            let raw = windows::core::Interface::as_raw(res) as usize;
+            if !self.seen_or_insert(raw) {
+                self.kept_dynamic.push(res.clone());
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn keep_dynamic_owned(&mut self, resource: &mut Option<ID3D12Resource>) -> bool {
+        if !self.on {
+            return false;
+        }
+        if let Some(res) = resource.take() {
+            let raw = windows::core::Interface::as_raw(&res) as usize;
+            if !self.seen_or_insert(raw) {
+                self.kept_dynamic.push(res);
+            }
+        }
+        true
     }
 }
 
@@ -7009,19 +7482,37 @@ pub(crate) struct TableBatchGuard {
     active: bool,
 }
 
+impl TableBatchGuard {
+    /// Flushes descriptor copies and drains dynamic-slot resources collected
+    /// during this table snapshot into the owning command list's keep list.
+    pub(crate) fn finish_into(mut self, out: &mut Vec<ID3D12Resource>) {
+        if self.active {
+            self.active = false;
+            copies_flush(Some(out));
+        }
+    }
+}
+
 impl Drop for TableBatchGuard {
     fn drop(&mut self) {
         if self.active {
-            copies_flush();
+            copies_flush(None);
         }
     }
 }
 
 /// Begins batching [`HostHeap::copy_from`] and resource retirements for a
 /// dynamic table on this thread; flushes when the returned guard drops.
-pub(crate) fn copies_begin() -> TableBatchGuard {
+pub(crate) fn copies_begin(recording: u64) -> TableBatchGuard {
     if table_batch() {
-        TABLE_BATCH.with(|b| b.borrow_mut().on = true);
+        TABLE_BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.on = true;
+            if recording == 0 || b.kept_recording != recording {
+                b.kept_seen = [0; 64];
+                b.kept_recording = recording;
+            }
+        });
         TableBatchGuard { active: true }
     } else {
         TableBatchGuard { active: false }
@@ -7047,20 +7538,31 @@ fn fill_ranges(
     }
 }
 
-fn copies_flush() {
-    let (mut copies, mut retired, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
+fn copies_flush(keep_out: Option<&mut Vec<ID3D12Resource>>) {
+    let (mut copies, mut retired, mut kept_dynamic, mut to_starts, mut to_sizes, mut from_starts, mut from_sizes) =
         TABLE_BATCH.with(|b| {
             let mut b = b.borrow_mut();
             b.on = false;
             (
                 std::mem::take(&mut b.copies),
                 std::mem::take(&mut b.retired),
+                std::mem::take(&mut b.kept_dynamic),
                 std::mem::take(&mut b.to_starts),
                 std::mem::take(&mut b.to_sizes),
                 std::mem::take(&mut b.from_starts),
                 std::mem::take(&mut b.from_sizes),
             )
         });
+    if !kept_dynamic.is_empty() {
+        if let Some(out) = keep_out {
+            out.append(&mut kept_dynamic);
+        } else {
+            TABLE_BATCH.with(|b| b.borrow_mut().kept_recording = 0);
+            crate::host::retire_resources(kept_dynamic.drain(..));
+        }
+    } else if keep_out.is_none() {
+        TABLE_BATCH.with(|b| b.borrow_mut().kept_recording = 0);
+    }
     if !copies.is_empty()
         && let Some(host) = host()
     {
@@ -7090,6 +7592,7 @@ fn copies_flush() {
     }
     copies.clear();
     retired.clear();
+    kept_dynamic.clear();
     TABLE_BATCH.with(|b| {
         let mut b = b.borrow_mut();
         if b.copies.capacity() < copies.capacity() {
@@ -7097,6 +7600,9 @@ fn copies_flush() {
         }
         if b.retired.capacity() < retired.capacity() {
             b.retired = retired;
+        }
+        if b.kept_dynamic.capacity() < kept_dynamic.capacity() {
+            b.kept_dynamic = kept_dynamic;
         }
         if b.to_starts.capacity() < to_starts.capacity() {
             b.to_starts = to_starts;
@@ -7138,8 +7644,8 @@ mod table_batch_tests {
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
 #[inline]
-fn list_view_key(words: [u32; 3]) -> (u64, u32) {
-    ((u64::from(words[1]) << 32) | u64::from(words[2]), words[0])
+fn list_view_key(words: [u32; 3]) -> u64 {
+    (u64::from(words[1]) << 32) | u64::from(words[2])
 }
 
 struct ListViews {
@@ -7151,12 +7657,13 @@ struct ListViews {
     step: usize,
     start: usize,
     /// Compact key -> entry index map so hash table probes stay in L1 cache.
-    index: std::collections::HashMap<(u64, u32), u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    index: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     entries: Vec<ListView>,
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    /// 16,384 CPU-only descriptor slots (8,192 SRV/UAV views + raw twins).
+    const SLOTS: u32 = 16_384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7196,25 +7703,47 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+/// Outcome of [`HostHeap::make_listed`]: avoids dropping and re-reading views
+/// (such as per-draw ring-buffer CBVs) that intentionally bypass `ListViews`.
+pub(crate) enum MakeListed {
+    Cached(u32, Listed),
+    NotCached(View),
+    Empty,
+}
+
+/// Calls `f` with a shared reference to the cached `View` at `entry_idx` in
+/// `recording`, avoiding a `View::clone()` on every `readable` call.
+pub(crate) fn with_listed_view<R>(recording: u64, entry_idx: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views
-            .index
-            .get(&list_view_key(words))
-            .map(|&i| views.entries[i as usize].view.clone())
+        views.entries.get(entry_idx as usize).map(|e| f(&e.view))
     })
 }
 
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+/// Calls `f` with a shared reference to the cached `View` matching `words` in
+/// `recording`, avoiding `descriptor::view` global slab lookups and `View::clone()`
+/// on `fresh_tables` hits.
+pub(crate) fn with_listed_view_by_words<R>(recording: u64, words: [u32; 3], f: impl FnOnce(&View) -> R) -> Option<R> {
+    if recording == 0 || words[0] != super::VIEW_TAG {
+        return None;
+    }
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let &idx = views.index.get(&list_view_key(words))?;
+        let entry = views.entries.get(idx as usize)?;
+        (entry.recording == recording).then(|| f(&entry.view))
+    })
+}
+
+/// Notes what is known of entry `entry_idx` in `recording` (O(1) direct index).
+pub(crate) fn note_listed_at(recording: u64, entry_idx: u32, listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(&i) = views.index.get(&list_view_key(words))
+            && let Some(entry) = views.entries.get_mut(entry_idx as usize)
         {
-            views.entries[i as usize].listed = listed;
+            entry.listed = listed;
         }
     });
 }

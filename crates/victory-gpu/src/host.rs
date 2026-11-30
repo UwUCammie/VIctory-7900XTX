@@ -102,6 +102,8 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// A list's batch of dynamic-slot resources, queued in O(1) without per-element moves.
+    Resources(Vec<ID3D12Resource>),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -690,6 +692,23 @@ pub(crate) fn retire_resources(objects: impl ExactSizeIterator<Item = ID3D12Reso
     RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
     let mut r = retired();
     r.extend(objects.map(|object| (started, Retired::Resource(object))));
+}
+
+/// [`retire_resource`] for an owned vector of resources in O(1).
+pub(crate) fn retire_resource_vec(objects: Vec<ID3D12Resource>) {
+    let n = objects.len() as u64;
+    if n == 0 {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    retired().push_back((started, Retired::Resources(objects)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -1454,7 +1473,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -1547,6 +1566,7 @@ type Note = (String, Option<(u64, u64)>);
 type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
+    std::hash::BuildHasherDefault<AddressHash>,
 >;
 
 /// What a list does with a depth texture that has a colour twin
@@ -9354,6 +9374,13 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
+            if !self.refreshes.is_empty() {
+                let jr = crate::watch::journal_reader();
+                self.refreshes.retain(|(shadow, from, to)| {
+                    shadow.nothing_new_with(*from, *to - *from, &jr) != Some(true)
+                });
+                drop(jr);
+            }
             self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -9382,16 +9409,53 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // Chunked dispatch + amortized JournalReader (mirrors refresh_front).
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                let check_clean = refreshes.len() > FEW || beside;
+                let span_chunk = if span_chunked() { (refreshes.len() / 64).clamp(1, 32) } else { 1 };
+                let span_chunks = refreshes.len().div_ceil(span_chunk);
+                crate::shadow::wide_each(span_chunks, move |chunk| {
+                    let base = chunk * span_chunk;
+                    let end = ((chunk + 1) * span_chunk).min(refreshes.len());
+                    let slice = &refreshes[base..end];
+                    if check_clean {
+                        let mut need_mask = 0u32;
                         #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        let mut known_clean = 0u64;
+                        {
+                            let jr = crate::watch::journal_reader();
+                            for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                                match shadow.nothing_new_with(*from, *to - *from, &jr) {
+                                    Some(true) => {
+                                        #[cfg(feature = "diagnostics")]
+                                        {
+                                            known_clean += 1;
+                                        }
+                                    }
+                                    _ => need_mask |= 1u32 << k,
+                                }
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if known_clean > 0 {
+                            FLUSHES[2].fetch_add(known_clean, Ordering::Relaxed);
+                        }
+                        while need_mask != 0 {
+                            let k = need_mask.trailing_zeros() as usize;
+                            need_mask &= need_mask - 1;
+                            let (shadow, from, to) = &slice[k];
+                            if shadow.nothing_new(*from, *to - *from) {
+                                #[cfg(feature = "diagnostics")]
+                                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            Self::update(shadow, *from, *to);
+                        }
+                    } else {
+                        for (shadow, from, to) in slice {
+                            Self::update(shadow, *from, *to);
+                        }
                     }
-                    Self::update(shadow, *from, *to);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
