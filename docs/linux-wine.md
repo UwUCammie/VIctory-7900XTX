@@ -2285,6 +2285,35 @@ lines took it from, left the disk during run 391. The log names the same provide
 both (`4.1.2 *`, id `0xf5a5ca1e81001002`). `scripts/play-1080p.sh` looks in that folder by
 default since, and says so when the DLL is not there.
 
+### The card's passes as lists of jobs (`VICTORY_CARD_BATCH`, runs 446-448, 2026-11-30)
+
+Issue #60's third source (readmet3xt-lab/foxhound `03cd7475`, VIctory-NVIDIA `330d1c27`),
+ported in `51bfab59`: where a submission has several spans of one copy in the card's memory
+to hash again or to compare, they go as one list of jobs and one dispatch
+(`CARD_COMPARE_BATCH`). On by default; `VICTORY_CARD_BATCH=0` as before; A/B-able.
+
+In town it hardly acts: a submission seldom has two spans of the same copy.
+
+| Town, `VICTORY_AB=10` | run 446 | run 447 |
+|---|---|---|
+| Frame at the same draws | -0.28 ± 0.28 ms | -0.05 ± 0.24 ms |
+| Hash passes a frame, off → on | 79 → 78, 1 of them over a list (3 jobs) | 80 → 79, 0 over a list (1 job) |
+| Compare passes a frame | 256, none over a list | 255, none over a list |
+| Lists not made for want of room | 0 | 0 |
+| Blips (pop watch) | +0.22 ± 0.87 points | -0.49 ± 1.12 points |
+
+Merged on Carlos's word, for scenes where one copy has several ranges a submission (the
+host test with the relay: 15 hash and 24 compare passes become 8 and 8). The four conditions
+for a change that is neutral on the frame are not all met: the mechanism is not seen acting
+in town, and the picture at the boat was not checked by a series by turns. CI green on the
+commit; both compares give the same hashes and flags on the card and on the software
+adapter (`card_compare_batch_matches_single_pass`).
+
+Not merged, on the fork's branch `i60-parts-one-call`: the joined parts of a submission in
+one call to the queue (`VICTORY_PARTS_ONE_CALL`, after mich0206 `2cc6fa38`). Run 448, stopped
+after 11 phases, shows 18.4 calls a frame in place of 35; its frame and picture are not
+measured. `VICTORY_SUBMIT_SPLIT` and `VICTORY_ASK_FIRST` are not ported: the card paces.
+
 ### What was left aside, judged again; host lists landed by the helper thread (`VICTORY_LAND_ASIDE`, runs 426-445, 2026-11-30)
 
 Town and the boat are paced by the card (89-95 % and 90 % busy), so nearly every gain on
