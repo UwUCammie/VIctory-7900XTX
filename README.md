@@ -169,8 +169,8 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone https://github.com/borntofrag34/VIctory-7900XTX-Linux
-cd VIctory-7900XTX-Linux
+git clone https://github.com/borntofrag34/VIctory-AMD-Linux
+cd VIctory-AMD-Linux
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
@@ -236,8 +236,8 @@ runtime's shaders), Rust with the `x86_64-pc-windows-msvc` target and
 the title.
 
 ```sh
-git clone https://github.com/borntofrag34/VIctory-7900XTX-Linux
-cd VIctory-7900XTX-Linux
+git clone https://github.com/borntofrag34/VIctory-AMD-Linux
+cd VIctory-AMD-Linux
 cp victory.example.toml victory.toml        # then set your paths as Wine sees them (Z:\home\...), outside this folder
 cargo xwin build --locked --profile diag -p victory --features diagnostics --target x86_64-pc-windows-msvc
 scripts/play.sh --cmd shaders                        # every shader of the title translated, once
