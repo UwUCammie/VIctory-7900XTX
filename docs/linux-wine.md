@@ -2103,6 +2103,55 @@ The shiny, "plastic" skin seen in the office and at the hairdresser's is neither
 `VICTORY_SKIN_FILL` nor the reflections' stand-in: `VICTORY_AMBIENT_SPECULAR=0` (run 382)
 leaves the cheeks as they are and blots the picture frames' glass. Left aside.
 
+### Heap sync by port 2's marks: the fork's pull request 73 not merged (issue #66, runs 389-390, 2026-11-30)
+
+UwUCammie's pull request 73 (`VICTORY_HEAP_SYNC_MARKS=1`, off by default): with port 1 under
+Wine the title's view heap lies in the home pages the write watch does not track,
+`Heap::written` is `None` and `sync_heaps` passes the heap over without a word. Then the
+records the title stores as bytes reach the host heap only through a draw's own table.
+Their line shows all plants gone for one frame about 1.5 times in 1,000 frames (0 in 3,572
+with the switch), for 25 → 19-21 fps.
+
+Two town runs (shared save, `play-1080p.sh` settings, 450 s), `VICTORY_AB=10,VICTORY_HEAP_SYNC_MARKS`,
+pop watch over seconds 150-440, the order reversed in the second (`VICTORY_AB_FIRST=1`). Built
+on `8c8a0e91` + the pull request, so on top of pull requests 71 and 72: no crash or lost
+device in either run, no amdgpu line in the kernel's log, and the pop watch's lines with
+`VICTORY_UI_PLANE_720`.
+
+- **It does what it says.** The line `renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame`
+  reads 0 slots told in every phase without the switch (as in runs 379-386). With it, ~85,000
+  slots told a frame in ~21 takings, its fallback looking at 16 pages whole and finding ~200
+  view records a frame that no store told of.
+- **Cost** (`ab-fit.py <log> 150`, fit on draws): run 389 +1.05 ms (se 0.27; pairs +1.05,
+  se 0.23), run 390 +0.88 ms (se 0.34; pairs +0.79, se 0.45). About 4 %, far less than on their line.
+- **Blips: no change.**
+
+| Pop watch (frames of one phase only) | without | with |
+|---|---|---|
+| run 389 (without first): frames, with blips (blocks) | 4,471, 191 (326) | 4,557, 189 (309) |
+| run 390 (with first) | 4,416, 181 (292) | 4,250, 199 (333) |
+| both: share of frames with blips | 4.19 % | 4.41 % |
+| frames with blips of 3-7 blocks / 8 or more | 59 / 1 | 54 / 0 |
+| frames with lone blocks (both runs) | 6,306 | 6,110 |
+
+  No frame of either side looks like their gap (every plant gone at once). The blips seen
+  (pictures from `VICTORY_POP_FOLDER`, the blocks found again by the watch's own test,
+  brightened) are cloud edges while the camera turns, where the frames before and after
+  happen to agree. The one blip of 17 blocks (run 390, frame 5591, without) is the whole
+  picture moved by a few pixels for one frame: the differences are only the edges of door
+  frames and signs, and the textures are all there.
+
+Not merged: within this walk, by day, it costs ~1 ms and changes nothing seen. Left open
+as a lead. Their gap pulses the exposure at night, which this walk does not reach. Whether it
+bears on the faces of #56 or the trees of #41 is not known.
+
+Kept from this work (diagnostics builds only): the pop watch counts per `VICTORY_AB` phase,
+whichever switches it changes, and only over three frames of one phase (it was
+`KEEP_SHOWN`/`UPLOAD_AHEAD` only); `VICTORY_AB_FIRST=<n>` numbers the phases from n (1 with one
+switch: on first; for switches read through `ab::pick`); `VICTORY_POP_SAVE=blips` saves pictures
+around blips only (in town lone blocks are in ~70 % of frames, and used up the 200 sets in
+13 s in run 389).
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
