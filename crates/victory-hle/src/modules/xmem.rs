@@ -1636,7 +1636,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1
-        || ranges.iter().any(|&(to, from, _)| (to | from) as usize % PAGE != 0)
+        || ranges.iter().any(|&(to, from, _)| !((to | from) as usize).is_multiple_of(PAGE))
     {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }

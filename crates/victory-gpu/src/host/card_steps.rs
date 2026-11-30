@@ -820,12 +820,6 @@ mod late {
         }
     }
 
-    /// Tests: nothing learned (the pages are one set for the process).
-    #[cfg(test)]
-    pub(super) fn forget() {
-        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
     fn learn(from: usize, to: usize, by: &str) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
