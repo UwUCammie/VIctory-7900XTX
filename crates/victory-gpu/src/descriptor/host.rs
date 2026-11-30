@@ -3374,14 +3374,60 @@ impl HostHeap {
                 entry_idx as usize
             };
             let made = &views.entries[entry_idx];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twin_set(index);
+            let main_dst = self.cpu(index).ptr;
+            let main_src = views.slot(made.at).ptr;
+            let has_twin = made.twin && twins;
+            let twin_dst = if has_twin { self.cpu(self.raw + index).ptr } else { 0 };
+            let twin_src = if has_twin { views.slot(made.at + 1).ptr } else { 0 };
+            let dynamic_slot = index >= self.count;
+            let batched = !self.sampler
+                && TABLE_BATCH.with(|b| {
+                    let mut b = b.borrow_mut();
+                    if !b.on {
+                        return false;
+                    }
+                    b.copies.push((main_dst, main_src));
+                    if has_twin {
+                        b.copies.push((twin_dst, twin_src));
+                    }
+                    if dynamic_slot {
+                        b.keep_dynamic_ref(made.kept.as_ref());
+                    }
+                    true
+                });
+            if batched {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let now = crate::host::coarse_ms() as u32;
+                    if let Some(written) = self.written.get(index as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if has_twin && let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if has_twin {
+                    self.twin_set(index);
+                } else {
+                    self.clear_twin(index);
+                }
+                if dynamic_slot {
+                    if self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.clear_dynamic_kept_slot(index);
+                    }
+                } else {
+                    self.keep_ref(index, made.kept.as_ref());
+                }
             } else {
-                self.clear_twin(index);
+                self.copy_from(index, views.slot(made.at));
+                if has_twin {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.twin_set(index);
+                } else {
+                    self.clear_twin(index);
+                }
+                self.keep_ref(index, made.kept.as_ref());
             }
-            self.keep_ref(index, made.kept.as_ref());
             MakeListed::Cached(entry_idx as u32, made.listed)
         })
     }
@@ -3407,13 +3453,33 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else if let Some(from) = null_desc(0) {
-            self.copy_from(index, from);
+            self.clear_twin(index);
+            self.keep(index, None);
+            return;
+        }
+        let mut batched = false;
+        if let Some(from) = null_desc(0) {
+            let dst = self.cpu(index).ptr;
+            batched = TABLE_BATCH.with(|b| b.borrow_mut().copy(dst, from.ptr));
+            if batched {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                self.copy_from(index, from);
+            }
         } else {
             null_view(self.at(index));
             self.put(index);
         }
         self.clear_twin(index);
+        if batched
+            && index >= self.count
+            && !self.has_dynamic_kept.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
         self.keep(index, None);
     }
 
@@ -3475,6 +3541,23 @@ impl HostHeap {
             } else {
                 null_buffer_view(self.at(self.raw + index));
                 self.put(self.raw + index);
+            }
+        }
+    }
+
+    #[cold]
+    fn clear_dynamic_kept_slot(&self, index: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if self.kept_raw.get(index as usize).is_some_and(|raw| raw.load(Relaxed) != 0)
+            && let Some(slot) = self.kept.get(index as usize)
+        {
+            let old = {
+                let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                self.kept_raw[index as usize].store(0, Release);
+                slot.take()
+            };
+            if let Some(old) = old {
+                retire(old);
             }
         }
     }
