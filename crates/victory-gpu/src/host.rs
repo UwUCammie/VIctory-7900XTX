@@ -2679,6 +2679,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// In-place `Shadow` handles kept alive until reset without polluting
+    /// `copies` / `refresh_spans` / `front_copies` with no-op `Step::Refresh` entries.
+    kept_in_place: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    kept_in_place_set: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -2752,6 +2756,8 @@ impl Deferred {
         self.summary.front_textures.clear();
         self.summary.blocking_indices.clear();
         self.kept.clear();
+        self.kept_in_place.clear();
+        self.kept_in_place_set.clear();
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
@@ -7455,7 +7461,29 @@ impl HostList {
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
-        let mut syncs = Vec::new();
+        struct PreludeScratch {
+            syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+            aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+            to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+            barriers: Vec<D3D12_RESOURCE_BARRIER>,
+            copying: ByCopy<u32>,
+        }
+        thread_local! {
+            static PRELUDE_SCRATCH: std::cell::RefCell<PreludeScratch> = std::cell::RefCell::new(PreludeScratch {
+                syncs: Vec::new(),
+                aliasing: Vec::new(),
+                to_copy: Vec::new(),
+                barriers: Vec::new(),
+                copying: ByCopy::default(),
+            });
+        }
+        PRELUDE_SCRATCH.with(|cell| {
+        let mut ps = cell.borrow_mut();
+        let PreludeScratch { syncs, aliasing, to_copy, barriers, copying } = &mut *ps;
+        syncs.clear();
+        aliasing.clear();
+        to_copy.clear();
+        barriers.clear();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
@@ -7474,9 +7502,6 @@ impl HostList {
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
         if syncs.is_empty() && uploads.is_empty() {
             for (_key, (first, last, copy)) in states.iter() {
                 let real = copy.state.load(Ordering::Relaxed);
@@ -7491,8 +7516,8 @@ impl HostList {
                 return None;
             }
         } else {
-            let mut copying: ByCopy<u32> = ByCopy::with_capacity_and_hasher(syncs.len() * 2 + uploads.len(), Default::default());
-            for (depth, twin, colour) in &syncs {
+            copying.clear();
+            for (depth, twin, colour) in syncs.iter() {
                 let (from, to) = if *colour {
                     (depth, &twin.colour)
                 } else {
@@ -7586,27 +7611,29 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                    list.ResourceBarrier(aliasing);
                 }
                 if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                    list.ResourceBarrier(to_copy);
                 }
-                for (depth, twin, colour) in &syncs {
+                for (depth, twin, colour) in syncs.iter() {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
                     upload.record(self, list);
                 }
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    list.ResourceBarrier(barriers);
                 }
                 list.Close()
             })
         };
+        syncs.clear();
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
+        })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -7808,6 +7835,36 @@ impl HostList {
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
+    /// Keeps an in-place `Shadow` alive until this list is reset without
+    /// recording a no-op `Step::Refresh` in `copies` / `refresh_spans`.
+    pub(crate) fn keep_in_place(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        const SLOTS: usize = 64;
+        thread_local! {
+            static SEEN: std::cell::UnsafeCell<[(u64, usize); SLOTS]> =
+                const { std::cell::UnsafeCell::new([(0, 0); SLOTS]) };
+        }
+        let epoch = self.refresh_epoch.load(Ordering::Relaxed);
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let slot = ((shadow_ptr >> 6) ^ (epoch as usize)) & (SLOTS - 1);
+        let hit = SEEN.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &*cell.get() };
+            table[slot] == (epoch, shadow_ptr)
+        });
+        if hit {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_in_place_set.insert(shadow_ptr) {
+            deferred.kept_in_place.push(shadow.clone());
+        }
+        SEEN.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &mut *cell.get() };
+            table[slot] = (epoch, shadow_ptr);
+        });
+    }
+
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,

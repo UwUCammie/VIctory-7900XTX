@@ -108,7 +108,9 @@ pub unsafe extern "C" fn memmove(dst: *mut core::ffi::c_void, src: *const core::
 
 /// `n` bytes from `src` to `dst`, lowest first. Small copies (`<= 64`) use
 /// inline SSE2/integer loads and stores to avoid `rep movsb` startup latency;
-/// larger copies use `rep movsb` (ERMS/FSRM).
+/// larger copies use an overlap-safe AVX2 128-byte loop when AVX2 is enabled
+/// (avoiding ERMS startup overhead and emitting full 32-byte stores for WC
+/// buffers), or `rep movsb` otherwise.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn forward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) {
@@ -118,6 +120,60 @@ unsafe fn forward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n:
             copy_small(dst.cast::<u8>(), src.cast::<u8>(), n);
             return;
         }
+        #[cfg(target_feature = "avx2")]
+        {
+            let d = dst.cast::<u8>();
+            let s = src.cast::<u8>();
+            let dst_tail = d.add(n - 32);
+            let src_tail = s.add(n - 32);
+            let rem = n;
+            core::arch::asm!(
+                // Preload the original last 32 bytes before any store so
+                // forward overlapping `memmove` (`dst < src`) stays exact.
+                "vmovdqu ymm4, ymmword ptr [{src_tail}]",
+                "cmp {rem}, 128",
+                "jb 3f",
+                "2:",
+                "vmovdqu ymm0, ymmword ptr [{s}]",
+                "vmovdqu ymm1, ymmword ptr [{s} + 32]",
+                "vmovdqu ymm2, ymmword ptr [{s} + 64]",
+                "vmovdqu ymm3, ymmword ptr [{s} + 96]",
+                "vmovdqu ymmword ptr [{d}], ymm0",
+                "vmovdqu ymmword ptr [{d} + 32], ymm1",
+                "vmovdqu ymmword ptr [{d} + 64], ymm2",
+                "vmovdqu ymmword ptr [{d} + 96], ymm3",
+                "add {s}, 128",
+                "add {d}, 128",
+                "sub {rem}, 128",
+                "cmp {rem}, 128",
+                "jae 2b",
+                "3:",
+                "cmp {rem}, 32",
+                "jb 4f",
+                "vmovdqu ymm0, ymmword ptr [{s}]",
+                "vmovdqu ymmword ptr [{d}], ymm0",
+                "add {s}, 32",
+                "add {d}, 32",
+                "sub {rem}, 32",
+                "jmp 3b",
+                "4:",
+                "vmovdqu ymmword ptr [{dst_tail}], ymm4",
+                "vzeroupper",
+                d = inout(reg) d => _,
+                s = inout(reg) s => _,
+                rem = inout(reg) rem => _,
+                src_tail = in(reg) src_tail,
+                dst_tail = in(reg) dst_tail,
+                out("ymm0") _,
+                out("ymm1") _,
+                out("ymm2") _,
+                out("ymm3") _,
+                out("ymm4") _,
+                options(nostack)
+            );
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
         core::arch::asm!(
             "rep movsb",
             inout("rdi") dst => _,
