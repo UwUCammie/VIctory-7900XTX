@@ -1894,6 +1894,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 struct DynamicSlots {
     cursor: u32,
     cursors: [u32; 8],
+    owners: [u32; 8],
     len: usize,
     /// Bit `i` is 1 when dynamic slot `i` is taken; padding bits `>= len` are
     /// kept set so word-level scans never allocate past `len`.
@@ -1913,7 +1914,7 @@ impl DynamicSlots {
                 0
             }
         });
-        Self { cursor: 0, cursors, len, bits }
+        Self { cursor: 0, cursors, owners: [0; 8], len, bits }
     }
 
     #[cfg(feature = "diagnostics")]
@@ -2017,11 +2018,24 @@ impl DynamicSlots {
     /// Per-thread sharded allocation: spreads concurrent worker threads across
     /// 8 distant regions of the dynamic ring to prevent cross-thread false
     /// sharing on `twins`, `strides_nonzero`, and `strides` cache lines.
-    fn take_shard(&mut self, n: usize, shard: usize) -> Option<usize> {
+    /// The first thread to allocate on a heap claims shard 0 (cursor 0),
+    /// keeping single-threaded allocation contiguous from the start.
+    fn take_shard(&mut self, n: usize, tid: u32) -> Option<usize> {
         if self.len < 4096 {
             return self.take(n);
         }
-        let s = shard & 7;
+        let s = self
+            .owners
+            .iter()
+            .position(|&o| o == tid)
+            .unwrap_or_else(|| {
+                if let Some(empty) = self.owners.iter().position(|&o| o == 0) {
+                    self.owners[empty] = tid;
+                    empty
+                } else {
+                    (tid as usize) & 7
+                }
+            });
         let cursor = self.cursors[s] as usize;
         let end = self.len;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
@@ -2047,11 +2061,11 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let found = if enough {
-            static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
             thread_local! {
-                static SHARD: usize = NEXT_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static TID: u32 = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            slots.take_shard(n as usize, SHARD.with(|&s| s))
+            slots.take_shard(n as usize, TID.with(|&id| id))
         } else {
             None
         };
