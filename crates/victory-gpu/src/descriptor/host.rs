@@ -2988,6 +2988,45 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        // Fast path for `View::Constant`: never a texture, never a placed view,
+        // never a bindless buffer stride/address. Skip texture queue checks when
+        // not queued and skip PCIe WC writes to `self.strides` unless this slot
+        // previously held a non-zero stride/kind/address (`self.strides_nonzero`).
+        if matches!(view, Some(View::Constant(..))) {
+            if self.queued.may(index) {
+                self.queue_texture(index, false, seen, crate::frame::current());
+            }
+            let in_spans = {
+                let bit = 1u64 << (index % 64);
+                self.spanned
+                    .0
+                    .get(index as usize / 64)
+                    .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+            };
+            if in_spans || !spans_quick() {
+                SPANS_QUICK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                placed.forget(index);
+                self.spanned.remove(index);
+            } else {
+                SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some((_, _, data)) = &self.strides
+                && index < victory_shader::emit::SLOT_STRIDES_COUNT
+                && self.strides_nonzero.remove(index)
+            {
+                // SAFETY: slot previously held a non-zero stride/kind/address; zero it.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+                write_view_address_raw(*data, index, 0);
+            }
+            if self.buffers.remove(index)
+                && record_change
+                && !(seen && self.copied_tabled(index, crate::frame::current()))
+            {
+                self.changed.put(index);
+            }
+            return Vec::new();
+        }
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a

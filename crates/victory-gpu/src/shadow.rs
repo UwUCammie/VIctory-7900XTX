@@ -42,7 +42,24 @@ impl CopyNotes {
 }
 
 /// A title buffer's host copy.
+#[repr(C)]
 pub(crate) struct Shadow {
+    /// Hot lock-free submit-time fields packed into the first 72 bytes so
+    /// `asked_ahead`, `writes_pending`, and `nothing_new_with` hit 1–2 cache lines.
+    /// Where the title buffer starts and how long it is.
+    start: u64,
+    len: u64,
+    /// Lock-free seqlock mirror of `copied.ranges` (written only under `copied`'s
+    /// lock; odd sequence = update in progress). Lets `nothing_new_with` skip
+    /// `copied.lock()` for the ~88% of spans that are already up to date.
+    ranged_seq: std::sync::atomic::AtomicU32,
+    /// Whether the memory is write-watched: unknown, yes, no.
+    watched: AtomicU8,
+    /// Fast mirror of `!pending.is_empty()`, updated under `pending`'s lock.
+    has_pending: std::sync::atomic::AtomicBool,
+    /// Fast mirror of `place.is_some()`, immutable after construction.
+    in_place: bool,
+    ranged: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, AtomicU64); 2],
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -54,23 +71,11 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
-    /// Where the title buffer starts and how long it is.
-    start: u64,
-    len: u64,
     /// Page and range notes are read and updated under the same lock.
     copied: Mutex<CopyNotes>,
-    /// Lock-free seqlock mirror of `copied.ranges` (written only under `copied`'s
-    /// lock; odd sequence = update in progress). Lets `nothing_new_with` skip
-    /// `copied.lock()` for the ~88% of spans that are already up to date.
-    ranged_seq: std::sync::atomic::AtomicU32,
-    ranged: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, AtomicU64); 2],
-    /// Whether the memory is write-watched: unknown, yes, no.
-    watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
-    /// Fast mirror of `!pending.is_empty()`, updated under `pending`'s lock.
-    has_pending: std::sync::atomic::AtomicBool,
     /// With `VICTORY_WC_NO_BACK=1`: ranges shaders wrote and that were not
     /// copied back ([`crate::wc::no_back`]): title memory there is older
     /// than the copy for good, so a refresh that cannot tell what the CPU
@@ -3384,7 +3389,7 @@ impl Shadow {
 
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
-        self.place.is_some()
+        self.in_place
     }
 
     /// Offset of a title address from the buffer's start.
@@ -3404,6 +3409,7 @@ impl Shadow {
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.in_place = true;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow
@@ -3412,6 +3418,10 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.in_place {
+            list.keep_in_place(self);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3444,6 +3454,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
+            in_place: false,
             card_owned: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -4325,7 +4336,7 @@ impl Shadow {
         len: usize,
         j: &crate::watch::JournalReader,
     ) -> Option<bool> {
-        if self.place.is_some() {
+        if self.in_place {
             return Some(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4353,7 +4364,7 @@ impl Shadow {
     }
 
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.in_place {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
