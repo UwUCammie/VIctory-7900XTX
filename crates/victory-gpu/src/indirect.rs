@@ -139,7 +139,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // The counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -296,6 +298,20 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     }
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
+/// multiplied by them, each at most 1, as before).
+///
+/// The title's mesh programs are one-dimensional, and a direct dispatch of
+/// one has always run so. Most of its indirect records are `(n, 1, 1)`, but
+/// those its terrain tessellation counts itself are `(n, 0, 0)`: multiplied
+/// out they drew nothing, while the depth of the same ground was there, so
+/// beaches and shores were black. From Slaktarn700/SlaktarnVI 69902468 (after
+/// ReTerryDavis/ReVIctory f1654756; VIctory-NVIDIA #996 is the same fix).
+fn one_dim() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Whether a record that does not fit in what is left of its list's budget
 /// takes the rest, so that every record after it runs empty too
 /// (`VICTORY_INDIRECT_REST=0`: it takes nothing, and the next one that fits
@@ -309,7 +325,12 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let bytes = crate::dxc::compile(source, "main", "cs_5_1")?;
     // SAFETY: the shader contains its root signature and remains alive
     // through root signature and pipeline creation.
