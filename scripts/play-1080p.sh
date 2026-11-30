@@ -53,7 +53,9 @@
 #                                     glasses and eyes no longer mirror the sky there; about 3 %
 #                                     a draw in town (run 281)
 #   FSR 4 `native`                    when AMD's signed amd_fidelityfx_upscaler_dx12.dll is found
-#                                     (FIDELITYFX_DIR, default: Forza Horizon 6's Steam folder):
+#                                     (FIDELITYFX_DIR, default ~/.local/share/victory/fidelityfx:
+#                                     a copy of the DLL from any game that ships FSR 4, here
+#                                     Cyberpunk 2077's 4.1.1.2740; not found, a line says so):
 #                                     the title's picture made at 1920x1080 and run through PC FSR
 #                                     4.1.2 (FSR4_LIBRARY, default ~/.local/share/victory/
 #                                     amdxcffx64.dll, from AMD's driver: docs/linux-wine.md;
@@ -95,7 +97,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 fsr=()
-fx="${FIDELITYFX_DIR:-$HOME/.steam/steam/steamapps/common/ForzaHorizon6}"
+# A folder of our own, not a game's: the Steam folder this pointed at was uninstalled one day
+# and the script went back to the title's upscaler without a word.
+fx="${FIDELITYFX_DIR:-$HOME/.local/share/victory/fidelityfx}"
 # FSR 4.1.2: AMD's amdxcffx64.dll of a recent driver (26.11.2: 2.4.0.4541), put beside
 # victory.exe, where Proton's amdxc64.dll looks first; without it the prefix's own (Proton
 # Experimental's, 4.1.1 with its INT8 path for RDNA 3) and VICTORY_FSR_VERSION=4.1.1.
@@ -113,6 +117,8 @@ if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
         fsr+=(VICTORY_FSR_VERSION=4.1.1)
         echo "FSR 4.1.1 native from $fx, Proton's (no $lib; FIDELITYFX_DIR=none: the title's upscaler)"
     fi
+elif [[ "$fx" != none ]]; then
+    echo "no amd_fidelityfx_upscaler_dx12.dll in $fx: the title's own upscaler from 1280x720 (copy the DLL there from a game that ships FSR 4, or name its folder in FIDELITYFX_DIR)" >&2
 fi
 
 exec "$here/play.sh" --start "${options[@]}" "$exe" \

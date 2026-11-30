@@ -992,8 +992,9 @@ lock for a third of a millisecond at a time, 2,000 times a second.
     to 145, `frame-3322`, `-3321` and `-3191`): face, glasses and collar are sharp with
     `native` and soft with the title's upscaler, `quality` between them (`sheets/fsr/` beside
     the logs). `scripts/play-1080p.sh` uses `native` when it finds the DLL (`FIDELITYFX_DIR`,
-    by default Forza Horizon 6's Steam folder, where this PC has one; `FIDELITYFX_DIR=none`
-    for the title's upscaler). Not provided to FSR: the exposure, reactive and transparency
+    by default `~/.local/share/victory/fidelityfx`, a copy from a game that ships FSR 4:
+    Forza Horizon 6's Steam folder until 2026-11-30, when that game left the disk;
+    `FIDELITYFX_DIR=none` for the title's upscaler). Not provided to FSR: the exposure, reactive and transparency
     masks (others reported noise on particles from that; not looked at here).
 
     What the title hands FSR (a test build logging each dispatch, run 148): the reactive and
@@ -2281,7 +2282,8 @@ a change is judged against the branch's own rate, by turns. Pictures:
 From run 392 on, AMD's `amd_fidelityfx_upscaler_dx12.dll` is Cyberpunk 2077's copy
 (4.1.1.2740) in `~/.local/share/victory/fidelityfx`: Forza Horizon 6's folder, where the
 lines took it from, left the disk during run 391. The log names the same provider with
-both (`4.1.2 *`, id `0xf5a5ca1e81001002`).
+both (`4.1.2 *`, id `0xf5a5ca1e81001002`). `scripts/play-1080p.sh` looks in that folder by
+default since, and says so when the DLL is not there.
 
 ### What was left aside, judged again; host lists landed by the helper thread (`VICTORY_LAND_ASIDE`, runs 426-445, 2026-11-30)
 
