@@ -200,11 +200,18 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
+        let mut deferred = list.deferred();
+        deferred.ensure_summary();
+        let Deferred { copies: steps, summary, .. } = &*deferred;
+        if summary.refresh_spans.iter().any(|(shadow, from, to)| {
+            copies
                 .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+                .any(|w| w.from < *to && *from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+        }) {
+            return true;
+        }
+        summary.blocking_indices.iter().any(|&idx| match steps[idx as usize] {
+            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < to && from < w.to),
             _ => false,
         })
     })
@@ -220,6 +227,7 @@ enum Does {
     /// Another read on the CPU (a texture, vertices expanded).
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
+    #[cfg(test)]
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
     Placed { dst: usize, src: usize, len: usize },
@@ -363,15 +371,25 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+        if writes {
+            for k in 0..out.len() {
+                let (j, at): (usize, u32) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
+        } else {
+            for &k in &copies {
+                let (j, at): (usize, u32) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
             }
         }
         if writes {
@@ -384,10 +402,24 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
+#[cfg(test)]
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     does.iter().any(|d| match *d {
         Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
         _ => false,
+    })
+}
+
+/// Whether any refresh in `runs` brings a host copy other than `shadow` up to
+/// date in `[from, to)`, checking each list's deduplicated `refresh_spans`.
+fn elsewhere_runs(runs: &[&HostList], shadow: usize, from: usize, to: usize) -> bool {
+    runs.iter().any(|list| {
+        let mut deferred = list.deferred();
+        deferred
+            .ensure_summary()
+            .refresh_spans
+            .iter()
+            .any(|(s, a, b)| Arc::as_ptr(s) as usize != shadow && meet((*a, *b), (from, to)))
     })
 }
 
@@ -415,14 +447,24 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
+/// its place in it). `written`: what flights may write. Walks only each list's
+/// pre-summarized `blocking_indices`, skipping `Step::Refresh` and `Step::GpuWrite`.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
+    let mut does = Vec::with_capacity(256);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(256);
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let mut deferred = list.deferred();
+        deferred.ensure_summary();
+        if deferred.summary.blocking_indices.is_empty() {
+            continue;
+        }
+        let Deferred { copies, summary, .. } = &*deferred;
+        let list_addr = std::ptr::from_ref::<HostList>(list) as usize;
+        for &idx in &summary.blocking_indices {
+            let i = idx as usize;
+            let step = &copies[i];
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -445,16 +487,11 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     }
                 }
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
-                },
                 Step::Run(_) => Does::Run,
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
-                Step::GpuWrite(..) | Step::Host(..) => continue,
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => continue,
             });
-            steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            steps.push((list_addr, i));
         }
     }
     (does, steps)
@@ -469,7 +506,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.deferred().ensure_summary().has_placed)?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -959,7 +996,7 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    if elsewhere_runs(runs, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {

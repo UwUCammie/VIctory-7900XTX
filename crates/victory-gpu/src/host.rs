@@ -2533,6 +2533,8 @@ struct DeferredSummary {
     has_copy_or_run: bool,
     /// True if `copies` contains any step other than `Step::Refresh`.
     has_non_refresh: bool,
+    /// True if `copies` contains any `Step::Placed`.
+    has_placed: bool,
     #[cfg(feature = "diagnostics")]
     refresh_count: u64,
     #[cfg(feature = "diagnostics")]
@@ -2546,8 +2548,9 @@ struct DeferredSummary {
     /// Textures touched by `Step::Texture` in recorded order, for `Batch::refresh_front`.
     front_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// Indices into `Deferred::copies` of steps that can block behind flights
-    /// (`Copy`, `Fill`, `Texture`, `Run`, `Placed`), so `blocked_by` skips all
-    /// `Step::Refresh` entries.
+    /// (`Copy`, `Fill`, `Texture`, `Run`, `Placed`, and ranged `Host`), so
+    /// `blocked_by`, `card_steps::does_of`, and `copied_read` skip all
+    /// `Step::Refresh` and `Step::GpuWrite` entries.
     blocking_indices: Vec<u32>,
 }
 
@@ -2555,6 +2558,7 @@ impl Deferred {
     fn summarize(&mut self) {
         self.summary.has_copy_or_run = false;
         self.summary.has_non_refresh = false;
+        self.summary.has_placed = false;
         #[cfg(feature = "diagnostics")]
         {
             self.summary.refresh_count = 0;
@@ -2577,8 +2581,13 @@ impl Deferred {
                     self.summary.has_non_refresh = true;
                     self.summary.blocking_indices.push(idx as u32);
                 }
-                Step::Fill(..) | Step::Placed(_) => {
+                Step::Fill(..) => {
                     self.summary.has_non_refresh = true;
+                    self.summary.blocking_indices.push(idx as u32);
+                }
+                Step::Placed(_) => {
+                    self.summary.has_non_refresh = true;
+                    self.summary.has_placed = true;
                     self.summary.blocking_indices.push(idx as u32);
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -2636,8 +2645,11 @@ impl Deferred {
                     self.summary.blocking_indices.push(idx as u32);
                     self.summary.front_textures.push(upload.staging.clone());
                 }
-                _ => {
+                &Step::Host(_, (from, to)) => {
                     self.summary.has_non_refresh = true;
+                    if from < to {
+                        self.summary.blocking_indices.push(idx as u32);
+                    }
                 }
             }
         }
@@ -2733,6 +2745,7 @@ impl Deferred {
         self.summary.ready = false;
         self.summary.has_copy_or_run = false;
         self.summary.has_non_refresh = false;
+        self.summary.has_placed = false;
         self.summary.refresh_spans.clear();
         self.summary.gpu_writes.clear();
         self.summary.front_copies.clear();
