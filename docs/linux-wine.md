@@ -1844,6 +1844,45 @@ No card hang. `scripts/play-1080p.sh` now leaves the workaround out and, when
 `line-290.txt` keeps 4.1.1 with the workaround, so runs stay comparable with the ones
 before.
 
+### The fork's pull request 63: less processor again, the frame the card's (UwUCammie, runs 348-351, 2026-11-30)
+
+One commit on the three threads that do the most besides the title's: the list threads (a
+per-thread count for `port_cbv::in_place`, a 1,024-entry front cache before `ListViews`'
+map, the twin bits of a table set once per 64 slots, root SRV/UAV slots kept through
+`kept_dynamic` instead of `kept[index]`'s lock, a dynamic slot's stride word left alone
+when zero since `null_dynamic_many` now clears the non-zero ones before release, in-place
+copies kept rather than refreshed by `ByCopy` and `Step::Refresh`), the submitting thread
+(clean front spans dropped before their `Arc` is cloned, `unguard` in one `VirtualProtect`
+for contiguous blocks, duplicate pages dropped in `ask_one_wave` and `ask_ahead_held`,
+`texture::digest` two blocks a turn, the same 128 bits) and the relay (one null, retire and
+release for every flight of a landing, `bury`'s drops on a thread of their own,
+`victory-bury`, a reused tiling buffer for texture read-backs). No switch: measured as whole
+runs, the merge of the pull request onto cad03a73 in a worktree against the branch.
+
+Unit tests under Wine: 444 pass, 4 fail, the 4 that fail on the branch too
+(`views_are_made_beside_the_heap_and_copied_in` and three of `watch`).
+
+Town as in the sections above (300 s read from 150 s), one after the other:
+
+| Run | Build | ms a frame (median) | Draws | Against run 349 at the same draws | Processors busy | List threads | Relay |
+|---|---|---|---|---|---|---|---|
+| 348 | with 63 | 27.4 | 7,129 | +1.06 ± 0.75 ms | 10.6 | 47 % each | 18 % |
+| 349 | the branch | 26.1 | 6,588 | | 11.0 | 50 % each | 13 % |
+| 350 | with 63 | 25.7 | 6,940 | +0.24 ± 0.74 ms | 10.7 | 48 % each | 18 % |
+
+The processors do about 3 % less for the same walk (the list threads 2-3 points each), but
+the frame is not shorter: the card's gfx engine is busy 89-92 % for the process in all
+three, so the pace is the card's, as after pull requests 48-52. The relay thread is busier
+(13 % to 18 % of a processor), not less as its author saw on a 7900 XT: not looked into.
+Its author measured 21.9 to 25.5 fps in an outdoor scene; a machine whose processors set
+the pace may see that, this one does not.
+
+Boat mission (run 351, frames 2 apart from 7,800 to 8,800): the mangrove pan came about
+155 frames later than in run 343 (8,758-8,800), and its left trees are there in every one
+of them, through the subtitle's change; 0.0 null raw twins of 569 a frame not on 16 bytes.
+The log's warnings are the branch's, in the same numbers. No card hang in the four runs.
+Merged: less processor work, the same picture.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
