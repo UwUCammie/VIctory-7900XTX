@@ -147,7 +147,13 @@ fn shards_of_pages(pages: impl IntoIterator<Item = usize>) -> u64 {
 /// holder changes them with no part's lock; held shared, a reader reads a
 /// part at a time, and who notes or needs a number that counts holds the
 /// parts it touches ([`Notes::hold`]).
-struct Notes([RwLock<Shard>; SHARDS]);
+struct Notes {
+    shards: [RwLock<Shard>; SHARDS],
+    /// Lock-free mirror of each shard's `max_written`, updated under the
+    /// shard's exclusive lock before mutating `written`, so `all_below` skips
+    /// cold shards without acquiring their `RwLock`.
+    max_written: [std::sync::atomic::AtomicU64; SHARDS],
+}
 
 /// A part of [`Notes`].
 struct Shard {
@@ -170,28 +176,31 @@ struct Shard {
 
 impl Notes {
     const fn new() -> Notes {
-        Notes([const { RwLock::new(Shard::new()) }; SHARDS])
-    }
-
-    /// The part of `page`, with the journal held alone.
-    fn shard_mut(&mut self, page: usize) -> &mut Shard {
-        self.0[shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner())
+        Notes {
+            shards: [const { RwLock::new(Shard::new()) }; SHARDS],
+            max_written: [const { std::sync::atomic::AtomicU64::new(0) }; SHARDS],
+        }
     }
 
     /// A part to read, the journal held shared or alone.
     fn read(&self, shard: usize) -> std::sync::RwLockReadGuard<'_, Shard> {
-        if let Ok(s) = self.0[shard].try_read() {
+        if let Ok(s) = self.shards[shard].try_read() {
             return s;
         }
         let began = std::time::Instant::now();
-        let s = self.0[shard].read().unwrap_or_else(|e| e.into_inner());
+        let s = self.shards[shard].read().unwrap_or_else(|e| e.into_inner());
         port7_waited(P7_PART_WAITS, began);
         s
     }
 
     /// See [`Shard::note`]; the journal held alone.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        self.shard_mut(page).note(page, parts, now)
+        let shard = shard_of(page);
+        let max_slot = &self.max_written[shard];
+        if now > max_slot.load(std::sync::atomic::Ordering::Relaxed) {
+            max_slot.store(now, std::sync::atomic::Ordering::Release);
+        }
+        self.shards[shard].get_mut().unwrap_or_else(|e| e.into_inner()).note(page, parts, now)
     }
 
     /// See [`Shard::parts_since`].
@@ -228,7 +237,11 @@ impl Notes {
         }
         match pieces(first, last) {
             Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
+                let shard = shard_of(from);
+                if self.max_written[shard].load(std::sync::atomic::Ordering::Acquire) <= floor {
+                    return true;
+                }
+                let s = self.read(shard);
                 if s.max_written <= floor {
                     return true;
                 }
@@ -272,6 +285,9 @@ impl Notes {
                 s.written.range(from..to).all(|(&p, &w)| w <= floor || each(p, w))
             }),
             None => (0..SHARDS).all(|shard| {
+                if self.max_written[shard].load(std::sync::atomic::Ordering::Acquire) <= floor {
+                    return true;
+                }
                 let s = self.read(shard);
                 s.max_written <= floor || s.written.range(first..last).all(|(&p, &w)| w <= floor || each(p, w))
             }),
@@ -292,12 +308,17 @@ impl Notes {
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
     fn hold(&self, shards: u64, write: bool) -> Held<'_> {
-        let mut held = Held { shards, read: Vec::new(), write: Vec::new() };
+        let mut held = Held {
+            shards,
+            max_written: &self.max_written,
+            read: Vec::new(),
+            write: Vec::new(),
+        };
         let mut m = shards;
         while m != 0 {
             let shard = m.trailing_zeros() as usize;
             m &= m - 1;
-            let lock = &self.0[shard];
+            let lock = &self.shards[shard];
             if write {
                 let guard = match lock.try_write() {
                     Ok(g) => g,
@@ -336,6 +357,7 @@ fn pieces(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usiz
 /// Parts of [`Notes`] held ([`Notes::hold`]).
 struct Held<'a> {
     shards: u64,
+    max_written: &'a [std::sync::atomic::AtomicU64; SHARDS],
     read: Vec<std::sync::RwLockReadGuard<'a, Shard>>,
     write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
 }
@@ -355,7 +377,12 @@ impl Held<'_> {
 
     /// See [`Shard::note`]; held for writing.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let shard = shard_of(page);
         let at = self.place(page);
+        let max_slot = &self.max_written[shard];
+        if now > max_slot.load(std::sync::atomic::Ordering::Relaxed) {
+            max_slot.store(now, std::sync::atomic::Ordering::Release);
+        }
         self.write[at].note(page, parts, now)
     }
 
