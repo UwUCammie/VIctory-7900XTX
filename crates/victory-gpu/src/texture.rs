@@ -703,36 +703,57 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         0x9e37_79b9_7f4a_7c15,
         0xc2b2_ae3d_27d4_eb4f,
     ];
-    let fold = |a: u64, b: u64| {
+    #[inline(always)]
+    fn fold(a: u64, b: u64) -> u64 {
         let p = u128::from(a) * u128::from(b);
         p as u64 ^ (p >> 64) as u64
-    };
-    let word = |b: &[u8]| {
-        let mut w = [0; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
-    let mut step = |block: &[u8; 64]| {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let a = word(&block[16 * i..16 * i + 8]);
-            let b = word(&block[16 * i + 8..16 * i + 16]);
-            // (What went in is added again: a product with a factor of zero
-            // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
-        }
-    };
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
-        step(block.try_into().unwrap_or(&[0; 64]));
     }
-    let rest = blocks.remainder();
+    #[inline(always)]
+    fn lane_step(lane: u64, k: u64, a: u64, b: u64) -> u64 {
+        // (What went in is added again: a product with a factor of zero
+        // forgets neither the lane nor the block.)
+        fold(a ^ k, b ^ lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b
+    }
+    #[inline(always)]
+    unsafe fn read_le64(p: *const u8) -> u64 {
+        // SAFETY: caller guarantees `p..p+8` lies within the live slice.
+        u64::from_le(unsafe { p.cast::<u64>().read_unaligned() })
+    }
+    let (mut l0, mut l1, mut l2, mut l3) = (K[0], K[1], K[2], K[3]);
+    let mut ptr = bytes.as_ptr();
+    let full = bytes.len() / 64;
+    for _ in 0..full {
+        // SAFETY: `ptr..ptr+64` is inside `bytes` for all `full` iterations.
+        unsafe {
+            let a0 = read_le64(ptr);
+            let b0 = read_le64(ptr.add(8));
+            let a1 = read_le64(ptr.add(16));
+            let b1 = read_le64(ptr.add(24));
+            let a2 = read_le64(ptr.add(32));
+            let b2 = read_le64(ptr.add(40));
+            let a3 = read_le64(ptr.add(48));
+            let b3 = read_le64(ptr.add(56));
+            l0 = lane_step(l0, K[4], a0, b0);
+            l1 = lane_step(l1, K[5], a1, b1);
+            l2 = lane_step(l2, K[6], a2, b2);
+            l3 = lane_step(l3, K[7], a3, b3);
+            ptr = ptr.add(64);
+        }
+    }
+    let rest = &bytes[full * 64..];
     let mut last = [0u8; 64];
     last[..rest.len()].copy_from_slice(rest);
-    step(&last);
+    let lp = last.as_ptr();
+    // SAFETY: `last` is 64 bytes long.
+    unsafe {
+        l0 = lane_step(l0, K[4], read_le64(lp), read_le64(lp.add(8)));
+        l1 = lane_step(l1, K[5], read_le64(lp.add(16)), read_le64(lp.add(24)));
+        l2 = lane_step(l2, K[6], read_le64(lp.add(32)), read_le64(lp.add(40)));
+        l3 = lane_step(l3, K[7], read_le64(lp.add(48)), read_le64(lp.add(56)));
+    }
     let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
+    let low = fold(l0 ^ K[1], l1 ^ len) ^ fold(l2 ^ K[3], l3 ^ K[5]);
+    let high = fold(l0.rotate_left(32) ^ K[6], l2 ^ len) ^ fold(l1.rotate_left(32) ^ K[7], l3 ^ K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
 }
 
@@ -2301,6 +2322,51 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[test]
+    fn digest_matches_reference_formula() {
+        fn ref_digest(bytes: &[u8]) -> super::Digest {
+            const K: [u64; 8] = [
+                0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db,
+                0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3,
+                0x1d8e_4e27_c47d_124f, 0xeb44_acca_b455_d165,
+                0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f,
+            ];
+            let fold = |a: u64, b: u64| {
+                let p = u128::from(a) * u128::from(b);
+                p as u64 ^ (p >> 64) as u64
+            };
+            let word = |b: &[u8]| {
+                let mut w = [0; 8];
+                w[..b.len()].copy_from_slice(b);
+                u64::from_le_bytes(w)
+            };
+            let mut lanes = [K[0], K[1], K[2], K[3]];
+            let mut step = |block: &[u8; 64]| {
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    let a = word(&block[16 * i..16 * i + 8]);
+                    let b = word(&block[16 * i + 8..16 * i + 16]);
+                    *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+                }
+            };
+            let mut blocks = bytes.chunks_exact(64);
+            for block in &mut blocks {
+                step(block.try_into().unwrap());
+            }
+            let rest = blocks.remainder();
+            let mut last = [0u8; 64];
+            last[..rest.len()].copy_from_slice(rest);
+            step(&last);
+            let len = bytes.len() as u64;
+            let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
+            let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
+            super::Digest(u128::from(low) << 64 | u128::from(high))
+        }
+        let buf: Vec<u8> = (0..4096usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+        for len in (0..=260).chain([511, 512, 513, 1024, 4096]) {
+            assert_eq!(super::digest(&buf[..len]), ref_digest(&buf[..len]), "len={len}");
+        }
     }
 
     /// What a texture met for the first time costs, by step, in

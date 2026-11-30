@@ -1485,6 +1485,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Bumped only when `deferred.refreshed` is cleared (list reset or title
+    /// write), so `defer_refresh` can deduplicate via a lock-free TLS cache.
+    refresh_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2542,6 +2545,10 @@ struct DeferredSummary {
     front_copies: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)>,
     /// Textures touched by `Step::Texture` in recorded order, for `Batch::refresh_front`.
     front_textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Indices into `Deferred::copies` of steps that can block behind flights
+    /// (`Copy`, `Fill`, `Texture`, `Run`, `Placed`), so `blocked_by` skips all
+    /// `Step::Refresh` entries.
+    blocking_indices: Vec<u32>,
 }
 
 impl Deferred {
@@ -2557,16 +2564,22 @@ impl Deferred {
         self.summary.gpu_writes.clear();
         self.summary.front_copies.clear();
         self.summary.front_textures.clear();
+        self.summary.blocking_indices.clear();
         let mut refresh_idx: ByCopy<usize> = ByCopy::default();
         let mut front_idx: ByCopy<usize> = ByCopy::default();
         let mut last_front = usize::MAX;
         let mut seen_writes: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
             Default::default();
-        for step in &self.copies {
+        for (idx, step) in self.copies.iter().enumerate() {
             match step {
                 Step::Copy(..) | Step::Run(_) => {
                     self.summary.has_copy_or_run = true;
                     self.summary.has_non_refresh = true;
+                    self.summary.blocking_indices.push(idx as u32);
+                }
+                Step::Fill(..) | Step::Placed(_) => {
+                    self.summary.has_non_refresh = true;
+                    self.summary.blocking_indices.push(idx as u32);
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -2620,6 +2633,7 @@ impl Deferred {
                 }
                 Step::Texture(upload) => {
                     self.summary.has_non_refresh = true;
+                    self.summary.blocking_indices.push(idx as u32);
                     self.summary.front_textures.push(upload.staging.clone());
                 }
                 _ => {
@@ -2706,6 +2720,36 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Clears all per-recording entries while retaining allocated backing
+    /// buffers and hash table capacities across list resets.
+    fn reset(&mut self) {
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        self.uploads.clear();
+        self.copies.clear();
+        self.summary.ready = false;
+        self.summary.has_copy_or_run = false;
+        self.summary.has_non_refresh = false;
+        self.summary.refresh_spans.clear();
+        self.summary.gpu_writes.clear();
+        self.summary.front_copies.clear();
+        self.summary.front_textures.clear();
+        self.summary.blocking_indices.clear();
+        self.kept.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
     }
 }
 
@@ -3402,7 +3446,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     // Whether a copy at its place waits for flights if a step reads it.
     let mut placed = false;
     for list in runs {
-        for step in &list.deferred().copies {
+        let mut deferred = list.deferred();
+        deferred.ensure_summary();
+        if deferred.summary.blocking_indices.is_empty() {
+            continue;
+        }
+        let Deferred { copies, summary, .. } = &*deferred;
+        for &idx in &summary.blocking_indices {
+            let step = &copies[idx as usize];
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -3501,6 +3552,16 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
+    UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    filter_stale_spans(spans)
+}
+
+fn filter_stale_spans(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if spans.is_empty() {
+        return spans;
+    }
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -3509,7 +3570,6 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
     }
@@ -4702,6 +4762,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                refresh_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6183,7 +6244,7 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::default();
+        let mut batch = RecycledBatch::take();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -6192,21 +6253,45 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // Fused with `stale_under_flights` candidate collection in the same walk
+        // while each `Shadow`'s hot cache line is already in L1, reusing TLS maps.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                let mut deferred = list.deferred();
-                let summary = deferred.ensure_summary();
-                for (shadow, from, to) in &summary.refresh_spans {
-                    if shadow.asked_ahead() {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*from, *to));
-                        *span = (span.0.min(*from), span.1.max(*to));
+            let mut stale_candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let ranges = SUBMIT_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.ask_spans.clear();
+                scratch.stale_places.clear();
+                let scanning = std::time::Instant::now();
+                for list in runs {
+                    let mut deferred = list.deferred();
+                    let summary = deferred.ensure_summary();
+                    for (shadow, from, to) in &summary.refresh_spans {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        if shadow.asked_ahead() {
+                            let span = scratch.ask_spans.entry(key).or_insert((*from, *to));
+                            *span = (span.0.min(*from), span.1.max(*to));
+                        }
+                        if behind && shadow.writes_pending() {
+                            match scratch.stale_places.get(&key) {
+                                Some(&i) => {
+                                    let s = &mut stale_candidates[i];
+                                    (s.1, s.2) = (s.1.min(*from), s.2.max(*to));
+                                }
+                                None => {
+                                    scratch.stale_places.insert(key, stale_candidates.len());
+                                    stale_candidates.push((shadow.clone(), *from, *to));
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                if behind {
+                    UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                let mut ranges = Vec::with_capacity(scratch.ask_spans.len());
+                ranges.extend(scratch.ask_spans.values().copied());
+                ranges
+            });
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -6224,7 +6309,7 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { filter_stale_spans(stale_candidates) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
@@ -7002,7 +7087,8 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().reset();
+        self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7601,6 +7687,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
         self.changed_something();
     }
 
@@ -7682,13 +7769,34 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        const SLOTS: usize = 64;
+        thread_local! {
+            static SEEN: std::cell::UnsafeCell<[(u64, usize, usize, usize); SLOTS]> =
+                const { std::cell::UnsafeCell::new([(0, 0, 0, 0); SLOTS]) };
+        }
+        let epoch = self.refresh_epoch.load(Ordering::Relaxed);
+        let shadow_ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let slot = ((shadow_ptr >> 6) ^ (address >> 6) ^ (len >> 4) ^ (epoch as usize)) & (SLOTS - 1);
+        let hit = SEEN.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &*cell.get() };
+            table[slot] == (epoch, shadow_ptr, address, len)
+        });
+        if hit {
+            return;
+        }
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let key = (shadow_ptr, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+        SEEN.with(|cell| {
+            // SAFETY: thread-local, non-reentrant leaf access.
+            let table = unsafe { &mut *cell.get() };
+            table[slot] = (epoch, shadow_ptr, address, len);
+        });
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -8060,6 +8168,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        self.refresh_epoch.store(next_epoch(), Ordering::Relaxed);
         drop(deferred);
         self.changed_something();
     }
@@ -8106,8 +8215,10 @@ impl HostList {
                     add(C::Refreshes, summary.refresh_count);
                     add(C::RefreshBytes, summary.refresh_bytes);
                 }
-                for (shadow, from, to) in &summary.refresh_spans {
-                    batch.add(shadow, *from, to - from);
+                if !batch.front_clean {
+                    for (shadow, from, to) in &summary.refresh_spans {
+                        batch.add(shadow, *from, to - from);
+                    }
                 }
                 if !batch.due.is_empty() {
                     batch.refresh_textures();
@@ -8502,6 +8613,54 @@ mod wide_refresh_tests {
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
+struct SubmitScratch {
+    ask_spans: ByCopy<(usize, usize)>,
+    stale_places: ByCopy<usize>,
+    front_at: ByCopy<usize>,
+    front_given: Vec<u32>,
+    batch: Batch,
+}
+
+thread_local! {
+    static SUBMIT_SCRATCH: std::cell::RefCell<SubmitScratch> = std::cell::RefCell::new(SubmitScratch::default());
+}
+
+struct RecycledBatch(Batch);
+
+impl RecycledBatch {
+    fn take() -> Self {
+        let mut b = SUBMIT_SCRATCH.with(|cell| std::mem::take(&mut cell.borrow_mut().batch));
+        b.clear();
+        Self(b)
+    }
+}
+
+impl std::ops::Deref for RecycledBatch {
+    type Target = Batch;
+    fn deref(&self) -> &Batch {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RecycledBatch {
+    fn deref_mut(&mut self) -> &mut Batch {
+        &mut self.0
+    }
+}
+
+impl Drop for RecycledBatch {
+    fn drop(&mut self) {
+        self.0.clear();
+        let taken = std::mem::take(&mut self.0);
+        let _ = SUBMIT_SCRATCH.try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.batch = taken;
+            }
+        });
+    }
+}
+
+#[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
@@ -8511,7 +8670,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8525,6 +8684,24 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// True while `front` is active and neither `title_written()` nor `flush_one()`
+    /// has run since `refresh_front`, so pure-refresh lists are guaranteed 100%
+    /// covered by `ahead` without per-span hash lookups.
+    front_clean: bool,
+}
+
+impl Batch {
+    fn clear(&mut self) {
+        self.refreshes.clear();
+        self.index.clear();
+        self.textures.clear();
+        self.due.clear();
+        self.placed.clear();
+        self.fills.clear();
+        self.ahead.clear();
+        self.front = false;
+        self.front_clean = false;
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8978,6 +9155,7 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        self.front_clean = false;
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
         }
@@ -9028,6 +9206,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.front_clean = false;
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -9048,7 +9227,55 @@ impl Batch {
                     }
                 }
             }
-            let mut spans = Vec::with_capacity(summary.front_copies.len());
+            let total = summary.front_copies.len();
+            // When the batch will be filtered inline (`small_inline`), check
+            // `nothing_new_with` before cloning `Arc<Shadow>` so unchanged copies
+            // never pay atomic clone+drop refcount churn.
+            if due.is_empty() && total <= 32 {
+                self.front = true;
+                self.front_clean = true;
+                self.ahead.reserve(total);
+                let mut dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+                #[cfg(feature = "diagnostics")]
+                let mut count_all = 0u64;
+                #[cfg(feature = "diagnostics")]
+                let mut count_clean = 0u64;
+                {
+                    let jr = crate::watch::journal_reader();
+                    for (shadow, from, to, _) in &summary.front_copies {
+                        if *from < *to {
+                            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                count_all += 1;
+                            }
+                            if shadow.nothing_new_with(*from, *to - *from, &jr) == Some(true) {
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    count_clean += 1;
+                                }
+                            } else {
+                                dirty.push((shadow.clone(), *from, *to));
+                            }
+                        }
+                    }
+                }
+                drop(deferred);
+                #[cfg(feature = "diagnostics")]
+                {
+                    FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                    FLUSHES[1].fetch_add(count_all, Ordering::Relaxed);
+                    FLUSHES[2].fetch_add(count_clean, Ordering::Relaxed);
+                }
+                if dirty.is_empty() {
+                    planning.end();
+                    return;
+                }
+                planning.next("refreshes in front: the spans");
+                self.refresh_spans_filtered(dirty, due, planning);
+                return;
+            }
+            let mut spans = Vec::with_capacity(total);
             for (shadow, from, to, _) in &summary.front_copies {
                 if *from < *to {
                     spans.push((shadow.clone(), *from, *to));
@@ -9059,43 +9286,88 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        // Multi-list submissions: fold `front_copies` directly with a single index
-        // map (`at`), avoiding the redundant `shadows` HashMap and `refresh_spans` pass.
-        let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(128, Default::default());
+        // Multi-list submissions: fold `front_copies` directly using TLS scratch
+        // buffers (`front_at`, `front_given`) to avoid per-submission HashMap rehashes.
         let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(128);
-        let mut given: Vec<u32> = Vec::with_capacity(128);
-        let mut part = 1u32;
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                part += 1;
-            }
-            let mut deferred = list.deferred();
-            let summary = deferred.ensure_summary();
-            if textures {
-                for staging in &summary.front_textures {
-                    if self.texture_due(staging) {
-                        due.push(staging.clone());
+        SUBMIT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let SubmitScratch { front_at: at, front_given: given, .. } = &mut *scratch;
+            at.clear();
+            given.clear();
+            let mut part = 1u32;
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    part += 1;
+                }
+                let mut deferred = list.deferred();
+                let summary = deferred.ensure_summary();
+                if textures {
+                    for staging in &summary.front_textures {
+                        if self.texture_due(staging) {
+                            due.push(staging.clone());
+                        }
+                    }
+                }
+                for (shadow, from, to, written) in &summary.front_copies {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let i = *at.entry(key).or_insert_with(|| {
+                        spans.push((shadow.clone(), usize::MAX, 0));
+                        given.push(0);
+                        spans.len() - 1
+                    });
+                    if given[i] != part && *from < *to {
+                        (spans[i].1, spans[i].2) = (spans[i].1.min(*from), spans[i].2.max(*to));
+                    }
+                    if *written {
+                        given[i] = part;
                     }
                 }
             }
-            for (shadow, from, to, written) in &summary.front_copies {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let i = *at.entry(key).or_insert_with(|| {
-                    spans.push((shadow.clone(), usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                if given[i] != part && *from < *to {
-                    (spans[i].1, spans[i].2) = (spans[i].1.min(*from), spans[i].2.max(*to));
-                }
-                if *written {
-                    given[i] = part;
-                }
-            }
-        }
+        });
         planning.next("refreshes in front: the spans");
         spans.retain(|s| s.1 < s.2);
         self.refresh_spans(spans, due, planning);
+    }
+
+    /// Continuation of the single-list `small_inline` path after `ahead` and
+    /// `nothing_new_with` have already been applied.
+    fn refresh_spans_filtered(
+        &mut self,
+        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        due: Vec<std::sync::Arc<crate::texture::Staging>>,
+        planning: crate::timeline::Span,
+    ) {
+        planning.end();
+        let _flush = crate::timeline::span("refreshes of copies");
+        let started = std::time::Instant::now();
+        let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+        #[cfg(feature = "diagnostics")]
+        let before_len = spans.len();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((before_len - spans.len()) as u64, Ordering::Relaxed);
+        if due.is_empty() && spans.is_empty() {
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
+        for (shadow, from, to) in &spans {
+            Self::update(shadow, *from, *to);
+        }
+        let took = started.elapsed().as_micros() as u64;
+        let summed = [0, 2]
+            .map(|i| PREPARING[i].load(Ordering::Relaxed))
+            .iter()
+            .zip(before)
+            .map(|(now, was)| now.saturating_sub(was))
+            .collect::<Vec<_>>();
+        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        PREPARING[0].fetch_add(took, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
@@ -9108,6 +9380,7 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        self.front_clean = true;
         self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));

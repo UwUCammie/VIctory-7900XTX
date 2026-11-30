@@ -106,13 +106,18 @@ pub unsafe extern "C" fn memmove(dst: *mut core::ffi::c_void, src: *const core::
     unsafe { core::mem::transmute::<usize, Copy>(c)(dst, src, n) }
 }
 
-/// `n` bytes from `src` to `dst`, lowest first.
+/// `n` bytes from `src` to `dst`, lowest first. Small copies (`<= 64`) use
+/// inline SSE2/integer loads and stores to avoid `rep movsb` startup latency;
+/// larger copies use `rep movsb` (ERMS/FSRM).
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn forward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) {
-    // SAFETY: the caller's promise; the direction flag is clear, as the ABI
-    // guarantees at every call.
+    // SAFETY: caller guarantees `n` valid non-overlapping bytes (or dst <= src).
     unsafe {
+        if n <= 64 {
+            copy_small(dst.cast::<u8>(), src.cast::<u8>(), n);
+            return;
+        }
         core::arch::asm!(
             "rep movsb",
             inout("rdi") dst => _,
@@ -123,24 +128,141 @@ unsafe fn forward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n:
     }
 }
 
-/// `n` bytes from `src` to `dst`, highest first (the destination begins
-/// inside the source). Rare: plain backward string moves are slow, but right.
+/// Overlapping-safe copy for `n <= 64` bytes using inline asm (so LLVM cannot
+/// fold this back into a recursive `memcpy`/`memmove` call). All loads finish
+/// before any store, making it safe for both forward and backward overlaps.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn copy_small(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: caller guarantees `[src..src+n)` and `[dst..dst+n)` are valid.
+    unsafe {
+        if n >= 32 {
+            core::arch::asm!(
+                "movdqu xmm0, [{src}]",
+                "movdqu xmm1, [{src} + 16]",
+                "movdqu xmm2, [{src_end} - 32]",
+                "movdqu xmm3, [{src_end} - 16]",
+                "movdqu [{dst}], xmm0",
+                "movdqu [{dst} + 16], xmm1",
+                "movdqu [{dst_end} - 32], xmm2",
+                "movdqu [{dst_end} - 16], xmm3",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                src_end = in(reg) src.add(n),
+                dst_end = in(reg) dst.add(n),
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack, preserves_flags)
+            );
+        } else if n >= 16 {
+            core::arch::asm!(
+                "movdqu xmm0, [{src}]",
+                "movdqu xmm1, [{src_end} - 16]",
+                "movdqu [{dst}], xmm0",
+                "movdqu [{dst_end} - 16], xmm1",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                src_end = in(reg) src.add(n),
+                dst_end = in(reg) dst.add(n),
+                out("xmm0") _,
+                out("xmm1") _,
+                options(nostack, preserves_flags)
+            );
+        } else if n >= 8 {
+            core::arch::asm!(
+                "mov {a}, qword ptr [{src}]",
+                "mov {b}, qword ptr [{src_end} - 8]",
+                "mov qword ptr [{dst}], {a}",
+                "mov qword ptr [{dst_end} - 8], {b}",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                src_end = in(reg) src.add(n),
+                dst_end = in(reg) dst.add(n),
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags)
+            );
+        } else if n >= 4 {
+            core::arch::asm!(
+                "mov {a:e}, dword ptr [{src}]",
+                "mov {b:e}, dword ptr [{src_end} - 4]",
+                "mov dword ptr [{dst}], {a:e}",
+                "mov dword ptr [{dst_end} - 4], {b:e}",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                src_end = in(reg) src.add(n),
+                dst_end = in(reg) dst.add(n),
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags)
+            );
+        } else if n >= 2 {
+            core::arch::asm!(
+                "mov {a:x}, word ptr [{src}]",
+                "mov {b:l}, byte ptr [{src_end} - 1]",
+                "mov word ptr [{dst}], {a:x}",
+                "mov byte ptr [{dst_end} - 1], {b:l}",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                src_end = in(reg) src.add(n),
+                dst_end = in(reg) dst.add(n),
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags)
+            );
+        } else if n == 1 {
+            core::arch::asm!(
+                "mov {a:l}, byte ptr [{src}]",
+                "mov byte ptr [{dst}], {a:l}",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                a = out(reg) _,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+/// `n` bytes from `src` to `dst`, highest first (the destination begins inside
+/// the source). Uses SSE2 32-byte high-to-low chunks instead of `std; rep movsb; cld`
+/// (which serializes to ~1 byte/cycle in microcode and hit 4.3% of list workers).
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline(never)]
 unsafe fn backward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) {
-    if n == 0 {
-        return;
-    }
-    // SAFETY: the caller's promise; the direction flag is set only for this
-    // one move and cleared again before returning, as the ABI requires.
+    let dst = dst.cast::<u8>();
+    let src = src.cast::<u8>();
+    // SAFETY: caller guarantees `[src..src+n)` and `[dst..dst+n)` are valid.
     unsafe {
+        if n <= 64 {
+            copy_small(dst, src, n);
+            return;
+        }
+        // Save the first 16 bytes before high-to-low chunks can overwrite `[dst..dst+16]`.
         core::arch::asm!(
-            "std",
-            "rep movsb",
-            "cld",
-            inout("rdi") dst.cast::<u8>().add(n - 1) => _,
-            inout("rsi") src.cast::<u8>().add(n - 1) => _,
-            inout("rcx") n => _,
+            "movdqu xmm0, [{src}]",
+            "2:",
+            "sub {rem}, 32",
+            "movdqu xmm1, [{src} + {rem}]",
+            "movdqu xmm2, [{src} + {rem} + 16]",
+            "movdqu [{dst} + {rem} + 16], xmm2",
+            "movdqu [{dst} + {rem}], xmm1",
+            "cmp {rem}, 32",
+            "ja 2b",
+            "cmp {rem}, 16",
+            "jbe 3f",
+            "sub {rem}, 16",
+            "movdqu xmm1, [{src} + {rem}]",
+            "movdqu [{dst} + {rem}], xmm1",
+            "3:",
+            "movdqu [{dst}], xmm0",
+            src = in(reg) src,
+            dst = in(reg) dst,
+            rem = inout(reg) n => _,
+            out("xmm0") _,
+            out("xmm1") _,
+            out("xmm2") _,
             options(nostack)
         );
     }
@@ -169,8 +291,20 @@ mod tests {
 
     #[test]
     fn overlapping_moves_match_copy_within() {
-        for (from, to, n) in [(0usize, 1usize, 100usize), (1, 0, 100), (0, 37, 500), (37, 0, 500), (5, 5, 10), (0, 1, 1)] {
-            let mut a: Vec<u8> = (0..600u32).map(|i| i as u8).collect();
+        let mut cases: Vec<(usize, usize, usize)> = vec![
+            (0, 1, 100), (1, 0, 100), (0, 37, 500), (37, 0, 500), (5, 5, 10), (0, 1, 1),
+        ];
+        for n in (0usize..=132).chain([255, 256, 257, 512, 1025]) {
+            for off in [1usize, 2, 3, 7, 15, 16, 17, 31, 32, 33, 64] {
+                if off < n {
+                    cases.push((0, off, n));
+                    cases.push((off, 0, n));
+                }
+            }
+        }
+        for (from, to, n) in cases {
+            let len = from.max(to) + n + 8;
+            let mut a: Vec<u8> = (0..len).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
             let mut b = a.clone();
             b.copy_within(from..from + n, to);
             // SAFETY: both ranges lie inside `a`.
