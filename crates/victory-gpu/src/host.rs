@@ -6257,41 +6257,67 @@ impl Host {
         // while each `Shadow`'s hot cache line is already in L1, reusing TLS maps.
         if crate::watch::once() {
             let mut stale_candidates: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-            let ranges = SUBMIT_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                scratch.ask_spans.clear();
-                scratch.stale_places.clear();
+            let ranges = if runs.len() == 1 {
                 let scanning = std::time::Instant::now();
-                for list in runs {
-                    let mut deferred = list.deferred();
-                    let summary = deferred.ensure_summary();
-                    for (shadow, from, to) in &summary.refresh_spans {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if shadow.asked_ahead() {
-                            let span = scratch.ask_spans.entry(key).or_insert((*from, *to));
-                            *span = (span.0.min(*from), span.1.max(*to));
-                        }
-                        if behind && shadow.writes_pending() {
-                            match scratch.stale_places.get(&key) {
-                                Some(&i) => {
-                                    let s = &mut stale_candidates[i];
-                                    (s.1, s.2) = (s.1.min(*from), s.2.max(*to));
-                                }
-                                None => {
-                                    scratch.stale_places.insert(key, stale_candidates.len());
-                                    stale_candidates.push((shadow.clone(), *from, *to));
-                                }
-                            }
-                        }
+                let mut deferred = runs[0].deferred();
+                let summary = deferred.ensure_summary();
+                let mut ranges = Vec::with_capacity(summary.refresh_spans.len());
+                for (shadow, from, to) in &summary.refresh_spans {
+                    if shadow.asked_ahead() {
+                        ranges.push((*from, *to));
+                    }
+                    if behind && shadow.writes_pending() {
+                        stale_candidates.push((shadow.clone(), *from, *to));
                     }
                 }
                 if behind {
                     UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                let mut ranges = Vec::with_capacity(scratch.ask_spans.len());
-                ranges.extend(scratch.ask_spans.values().copied());
                 ranges
-            });
+            } else {
+                SUBMIT_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    scratch.ask_spans.clear();
+                    scratch.stale_places.clear();
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(128);
+                    let scanning = std::time::Instant::now();
+                    for list in runs {
+                        let mut deferred = list.deferred();
+                        let summary = deferred.ensure_summary();
+                        for (shadow, from, to) in &summary.refresh_spans {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            if shadow.asked_ahead() {
+                                match scratch.ask_spans.get(&key) {
+                                    Some(&i) => {
+                                        let span = &mut ranges[i];
+                                        *span = (span.0.min(*from), span.1.max(*to));
+                                    }
+                                    None => {
+                                        scratch.ask_spans.insert(key, ranges.len());
+                                        ranges.push((*from, *to));
+                                    }
+                                }
+                            }
+                            if behind && shadow.writes_pending() {
+                                match scratch.stale_places.get(&key) {
+                                    Some(&i) => {
+                                        let s = &mut stale_candidates[i];
+                                        (s.1, s.2) = (s.1.min(*from), s.2.max(*to));
+                                    }
+                                    None => {
+                                        scratch.stale_places.insert(key, stale_candidates.len());
+                                        stale_candidates.push((shadow.clone(), *from, *to));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if behind {
+                        UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    ranges
+                })
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -7440,7 +7466,10 @@ impl HostList {
         let mut barriers = Vec::new();
         if syncs.is_empty() && uploads.is_empty() {
             for (_key, (first, last, copy)) in states.iter() {
-                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copy.state.load(Ordering::Relaxed);
+                if real != *last {
+                    copy.state.store(*last, Ordering::Relaxed);
+                }
                 if real != *first {
                     barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
                 }
@@ -7514,7 +7543,10 @@ impl HostList {
                 }
             }
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copy.state.load(Ordering::Relaxed);
+                if real != *last {
+                    copy.state.store(*last, Ordering::Relaxed);
+                }
                 let real = copying.get(key).copied().unwrap_or(real);
                 (real != *first)
                     .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
@@ -8304,7 +8336,9 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
-                    batch.add(shadow, *address, *len);
+                    if !batch.front_clean {
+                        batch.add(shadow, *address, *len);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -8614,7 +8648,7 @@ mod wide_refresh_tests {
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct SubmitScratch {
-    ask_spans: ByCopy<(usize, usize)>,
+    ask_spans: ByCopy<usize>,
     stale_places: ByCopy<usize>,
     front_at: ByCopy<usize>,
     front_given: Vec<u32>,
@@ -9333,7 +9367,7 @@ impl Batch {
     /// `nothing_new_with` have already been applied.
     fn refresh_spans_filtered(
         &mut self,
-        mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         due: Vec<std::sync::Arc<crate::texture::Staging>>,
         planning: crate::timeline::Span,
     ) {
@@ -9341,11 +9375,6 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        #[cfg(feature = "diagnostics")]
-        let before_len = spans.len();
-        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-        #[cfg(feature = "diagnostics")]
-        FLUSHES[2].fetch_add((before_len - spans.len()) as u64, Ordering::Relaxed);
         if due.is_empty() && spans.is_empty() {
             let took = started.elapsed().as_micros() as u64;
             PREPARING[0].fetch_add(took, Ordering::Relaxed);
