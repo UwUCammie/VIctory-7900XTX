@@ -2917,6 +2917,7 @@ struct Guards {
 ///   checking `PROTECTED.any(first, last)` (`SeqCst`).
 /// - Protectors set `PROTECTED.set(block)` (`SeqCst`) before checking
 ///   `left_alone_any` / `left_alone_block` (`SeqCst`).
+///
 /// Lock hierarchy: `GUARDS` -> `KERNEL_WRITES` / `CHANGING_RANGES` (never
 /// reversed).
 static KERNEL_WRITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -4556,7 +4557,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         open(&g, at, end);
         return;
     }
-    open(&mut title_memory_changed(at, len), at, end);
+    open(&title_memory_changed(at, len), at, end);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is

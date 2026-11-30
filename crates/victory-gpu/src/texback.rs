@@ -325,7 +325,7 @@ struct Landed {
     skipped_subresources: u64,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 pub(crate) fn landed_counts() -> [u64; 5] {
     let tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
     let t = &tracked.landed;

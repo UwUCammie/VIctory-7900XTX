@@ -171,7 +171,6 @@ unsafe fn forward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n:
                 out("ymm4") _,
                 options(nostack)
             );
-            return;
         }
         #[cfg(not(target_feature = "avx2"))]
         core::arch::asm!(

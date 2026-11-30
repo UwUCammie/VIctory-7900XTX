@@ -7651,7 +7651,7 @@ impl HostList {
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
         if syncs.is_empty() && uploads.is_empty() {
-            for (_key, (first, last, copy)) in states.iter() {
+            for (first, last, copy) in states.values() {
                 let real = copy.state.load(Ordering::Relaxed);
                 if real != *last {
                     copy.state.store(*last, Ordering::Relaxed);
@@ -7938,7 +7938,7 @@ impl HostList {
         };
         let steps = &deferred.copies[first.min(deferred.copies.len())..];
         let seen = steps.iter().rev().map(|step| match step {
-            Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.from_upload() },
+            Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.copies_upload() },
             &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
             &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
             Step::Run(_) => crate::port_rt::Seen::Anything,
@@ -9615,13 +9615,12 @@ impl Batch {
         for (key, shadow, from, to) in raw_spans {
             if from < to {
                 self.ahead.insert(key, (from, to));
-                match shadow {
-                    Some(s) => spans.push((s, from, to)),
-                    None => {
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            pre_clean += 1;
-                        }
+                if let Some(s) = shadow {
+                    spans.push((s, from, to));
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        pre_clean += 1;
                     }
                 }
             }

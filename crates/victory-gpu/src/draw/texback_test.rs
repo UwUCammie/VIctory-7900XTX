@@ -99,8 +99,10 @@ fn water_readback_preserves_texels_outside_bound_uavs() {
     host.execute(&[&list]);
     assert_eq!(crate::texback::landed_counts(), [3, 9, 8, 14, 5]);
 
-    // An XOR layout can be sized, but the layer cannot tile its texels.
-    let xor = victory_formats::texture::Swizzle::SW_4KB_S_X;
+    // An XOR layout can be sized, but the layer cannot tile its texels:
+    // SW_4KB_R_X, the one XOR mode left without a pattern since every other
+    // one got its addresses (4df6d7f1, trustno1-coder/VIctory-NVIDIA #932).
+    let xor = victory_formats::texture::Swizzle::SW_4KB_R_X;
     let owner = texture(1, 1, D3D12_TEXTURE_LAYOUT(0x100 | xor.0 as i32));
     let title = owner.as_raw().cast();
     let (layout, at, size) = crate::resource::title_texture(title).unwrap();

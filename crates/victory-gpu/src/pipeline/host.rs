@@ -1206,6 +1206,24 @@ mod tests {
             eprintln!("no host depth bounds support; skipped");
             return;
         }
+        // Microsoft's software adapters (WARP, the Basic Render Driver a CI
+        // runner without a card gets, vendor 0x1414) report depth bounds and
+        // let the draw through anyway; checked on a card (RX 7900,
+        // vkd3d-proton).
+        let software = {
+            use windows::Win32::Graphics::Dxgi::*;
+            // SAFETY: plain DXGI queries.
+            unsafe {
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                    .and_then(|a| a.GetDesc1())
+                    .is_ok_and(|d| d.VendorId == 0x1414 || d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+            }
+        };
+        if software {
+            eprintln!("software adapter: depth bounds not applied there; skipped");
+            return;
+        }
         let Some(dxc) = dxc() else {
             eprintln!("no PC dxc.exe; skipped");
             return;

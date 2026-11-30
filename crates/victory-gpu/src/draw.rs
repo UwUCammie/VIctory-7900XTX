@@ -906,6 +906,7 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
@@ -913,17 +914,6 @@ pub(crate) struct BufferSweep {
     spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-}
-
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self {
-            passes: 0,
-            ranges: HeapRanges::default(),
-            spans: Default::default(),
-            unwatched: Default::default(),
-        }
-    }
 }
 
 impl<T> HeapRanges<T> {

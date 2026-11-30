@@ -84,7 +84,9 @@ pub(crate) fn frame_drew(draws: u64) {
     // frame after), and the clock changed 183 times in 100 s without this
     // (run 99).
     static FEW: AtomicU64 = AtomicU64::new(u64::MAX / 2);
-    let few = if draws < least { FEW.fetch_add(1, Ordering::Relaxed) + 1 } else { FEW.swap(0, Ordering::Relaxed) * 0 };
+    let few = if draws < least { FEW.fetch_add(1, Ordering::Relaxed) + 1 } else { FEW.store(0, Ordering::Relaxed);
+        0
+    };
     let wanted = if few >= 30 { THIRTIETH.max(fast) } else { fast };
     let mut clock = clock();
     let Some(c) = clock.as_mut() else { return };

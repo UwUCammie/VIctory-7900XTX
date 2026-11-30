@@ -8022,7 +8022,7 @@ impl TableBatch {
 
     #[inline]
     fn seen_or_insert(&mut self, raw: usize) -> bool {
-        let slot = (raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+        let slot = raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
         if self.kept_seen[slot] == raw {
             true
         } else {
