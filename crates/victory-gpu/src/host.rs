@@ -6275,6 +6275,11 @@ impl Host {
                     _ => None,
                 })
                 .collect();
+            // Before anything they wrote is in title memory: what the title
+            // wrote late there.
+            for own in flights.iter().filter_map(|f| f.own.as_ref()) {
+                own.landing();
+            }
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -6323,6 +6328,17 @@ impl Host {
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
         }
+        // What these flights wrote, for those that look for what the title
+        // wrote late.
+        let mut wrote: Vec<(usize, usize)> = Vec::new();
+        if card_steps::learns() && items.iter().any(|l| matches!(l, Late::Run(f) if f.own.is_some())) {
+            for item in &items {
+                if let Late::Run(flight) = item {
+                    wrote.extend(flight.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
+                    wrote.extend(flight.texture_back_ranges.iter().copied());
+                }
+            }
+        }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
@@ -6341,7 +6357,7 @@ impl Host {
                         self.card_done(card);
                     }
                     if let Some(own) = flight.own {
-                        own.landed();
+                        own.landed(&wrote);
                     }
                     for detached in &mut flight.lists {
                         detached.take_tables_done(&mut all_dynamic, &mut all_kept);
@@ -6950,6 +6966,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        card_steps::waited_late();
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -9129,6 +9146,7 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
+                    card_steps::copied_late(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
