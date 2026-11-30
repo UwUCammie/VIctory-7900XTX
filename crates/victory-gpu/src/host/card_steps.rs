@@ -703,9 +703,11 @@ pub(super) struct Taken {
     /// The fills' places, lengths and places in the buffer between
     /// ([`late`]).
     sent: Vec<(usize, usize, u64)>,
-    /// The fills of the submission done on the CPU: upload memory, place,
-    /// length ([`late`]).
-    cpu: Vec<(usize, usize, usize)>,
+    /// The places of the fills of the submission done on the CPU, and what
+    /// title memory held there when it was taken ([`late`]).
+    cpu: Vec<(usize, Box<[u8]>)>,
+    /// Copies of ours done before it was taken ([`late::copied`]).
+    copies: u64,
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -727,43 +729,170 @@ pub(super) struct Taken {
 /// learned and those on the CPU not, the stretching stayed.
 ///
 /// So what each fill of a taken submission read (on the card: read back from
-/// the buffer between; on the CPU: the upload memory it filled) is compared
-/// with title memory when the submission has landed (the title has not been
-/// told: what it wrote meanwhile it wrote before the card was to read it).
-/// Pages where they differ are learned, and a submission with any fill there
-/// waits as without card steps. The first time is drawn with the old bytes;
-/// from then on it is exact. At the boat that is about every submission card
-/// steps took: 88 ms a frame against 94 without the check, and 95 without card
-/// steps (the frame waits on the card; runs at one place, within their
-/// spread). Off by default here: on this RX 7900 GRE under Wine it cost about
-/// 7.5 ms a frame of the submitting thread (runs 205-211). `VICTORY_CARD_STEPS_LEARN=1`: on.
+/// the buffer between; on the CPU: title memory when the submission was taken,
+/// as the upload memory it fills is slow to read) is compared with title
+/// memory when the card has run it (the title has not been told: what it wrote
+/// meanwhile it wrote before the card was to read it). Pages where they differ
+/// are learned, and a submission with any fill there waits as without card
+/// steps. The first time is drawn with the old bytes; from then on it is
+/// exact. At the boat that is about every submission card steps took: 88 ms a
+/// frame against 94 without the check, and 95 without card steps (the frame
+/// waits on the card; runs at one place, within their spread).
+///
+/// Two others write there as well, neither of them late: our copies (the
+/// title's buffer copies of later submissions, done in title memory when those
+/// are prepared, for the draws behind them), and what the flights themselves
+/// wrote (put into title memory when they land; a submission may write what
+/// its fills read, behind them). In free roam every fill found with other
+/// bytes was one of those (4 to 9 a frame, run abl5) but for one moment when
+/// the world appeared; taken for late writes they kept some 15 pages waited
+/// for, three submissions a frame, for 4.5 to 5 ms of every frame on an RX
+/// 7900 XT (in-run A/B, 33.5 against 38.5 ms; 7.5 ms of the submitting thread
+/// on an RX 7900 GRE, runs 205-211). So the bytes our copies wrote since the
+/// submission was taken are left out, fills on the CPU are compared before
+/// anything the flights wrote is in title memory, and those on the card
+/// outside what they wrote.
+///
+/// A learned page is forgotten when nothing was written late there for a
+/// while: each such wait looks at what its fills there are to read before and
+/// after it, and [`FIRST`] waits in a row that changed none of it end it (a
+/// page learned again waits [`MORE`] times as long).
+///
+/// Off by default. `VICTORY_CARD_STEPS_LEARN=1`: on.
 mod late {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const PAGE: usize = 4096;
 
-    static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    /// After this many waits in a row that nothing was written in, a page
+    /// learned is forgotten (about a second of them at three a frame).
+    const FIRST: u32 = 96;
+    /// By how much longer it is waited for each time it is learned again, and
+    /// the most.
+    const MORE: u32 = 8;
+    const MOST: u32 = FIRST * MORE * MORE * MORE;
+
+    /// A page found written late.
+    struct Learned {
+        /// Whether fills there wait.
+        waits: bool,
+        /// Waits in a row that nothing was written there in, and how many of
+        /// them end it.
+        quiet: u32,
+        most: u32,
+    }
+
+    #[derive(Default)]
+    struct Pages {
+        all: std::collections::HashMap<usize, Learned>,
+        /// How many of them wait.
+        waiting: usize,
+    }
+
+    static PAGES: Mutex<Option<Pages>> = Mutex::new(None);
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
-    /// compared, found written again.
-    pub(super) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// compared, found written again; pages forgotten in all; refused
+    /// submissions' fills found written in the wait.
+    pub(super) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    /// The fills of learned pages (place, length) of the submission refused
+    /// last, and what they would have read before its wait ([`refused`],
+    /// [`waited`]); under the submission lock.
+    static REFUSED: Mutex<Vec<(usize, usize, Option<Box<[u8]>>)>> = Mutex::new(Vec::new());
 
     pub(super) fn on() -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(on) = crate::ab::pick("VICTORY_CARD_STEPS_LEARN") {
+            return on;
+        }
+        asked()
+    }
+
+    fn asked() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_some_and(|v| v == "1"))
+    }
+
+    fn pages_of(from: usize, to: usize) -> std::ops::Range<usize> {
+        from / PAGE..to.div_ceil(PAGE)
     }
 
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+        pages
+            .as_ref()
+            .filter(|p| p.waiting > 0)
+            .is_some_and(|p| pages_of(from, to).any(|page| p.all.get(&page).is_some_and(|l| l.waits)))
+    }
+
+    /// The pages learned that wait now.
+    pub(super) fn waiting() -> usize {
+        PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |p| p.waiting)
+    }
+
+    /// What title memory holds at `[src, src + len)`.
+    pub(super) fn now(src: usize, len: usize) -> Option<(usize, Box<[u8]>)> {
+        let mut bytes = vec![0; len].into_boxed_slice();
+        crate::host::read_into(src as *const u8, &mut bytes).then_some((src, bytes))
+    }
+
+    /// A submission is refused for `fills` of learned pages (place, length,
+    /// whether flights may write there: the wait brings that in itself).
+    pub(super) fn refused(fills: impl Iterator<Item = (usize, usize, bool)>) {
+        let mut seen = std::collections::HashSet::new();
+        let read = fills
+            .filter(|f| seen.insert(*f))
+            .map(|(src, len, flights)| (src, len, if flights { None } else { now(src, len).map(|r| r.1) }))
+            .collect();
+        *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = read;
+    }
+
+    /// The refused submission has waited: whether the title wrote in the wait
+    /// what its fills read. Pages it left alone long enough are forgotten.
+    pub(super) fn waited() {
+        let read = std::mem::take(&mut *REFUSED.lock().unwrap_or_else(|e| e.into_inner()));
+        if read.is_empty() {
+            return;
+        }
+        let mut looked: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+        for (src, len, before) in &read {
+            let wrote = before.as_ref().is_some_and(|before| now(*src, *len).is_none_or(|(_, then)| then != *before));
+            COUNTS[7].fetch_add(u64::from(wrote), Ordering::Relaxed);
+            for page in pages_of(*src, src + len) {
+                *looked.entry(page).or_default() |= wrote;
+            }
+        }
+        quiet(looked);
+    }
+
+    /// The pages of a refused submission's fills, and whether the title wrote
+    /// there in its wait.
+    fn quiet(looked: impl IntoIterator<Item = (usize, bool)>) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = pages.as_mut() else { return };
+        for (page, wrote) in looked {
+            let Some(learned) = pages.all.get_mut(&page).filter(|l| l.waits) else { continue };
+            learned.quiet = if wrote { 0 } else { learned.quiet + 1 };
+            if learned.quiet >= learned.most {
+                learned.waits = false;
+                pages.waiting -= 1;
+                COUNTS[6].fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
     /// place in the buffer between) read, in `back`, compared with title
     /// memory now.
-    pub(super) fn landed(sent: &[(usize, usize, u64)], back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    pub(super) fn landed(
+        sent: &[(usize, usize, u64)],
+        back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        copies: u64,
+        flights: &[(usize, usize)],
+    ) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
         let Some(end) = sent.iter().map(|&(_, len, at)| at as usize + len).max() else {
             return;
@@ -774,13 +903,15 @@ mod late {
             return;
         }
         // SAFETY: mapped, `end` bytes.
-        compare(sent, unsafe { std::slice::from_raw_parts(mapped as *const u8, end) });
+        compare(sent, unsafe { std::slice::from_raw_parts(mapped as *const u8, end) }, copies, flights);
         // SAFETY: mapped above; nothing written.
         unsafe { back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
     }
 
-    /// [`landed`] with what the card read in `card`.
-    pub(super) fn compare(sent: &[(usize, usize, u64)], card: &[u8]) {
+    /// [`landed`] with what the card read in `card`. `flights`: what those
+    /// that landed together wrote (a submission may write what its fills
+    /// read, behind them).
+    pub(super) fn compare(sent: &[(usize, usize, u64)], card: &[u8], copies: u64, flights: &[(usize, usize)]) {
         let mut now = Vec::new();
         for &(src, len, at) in sent {
             let Some(read) = card.get(at as usize..at as usize + len) else { continue };
@@ -793,49 +924,190 @@ mod late {
             if now == read {
                 continue;
             }
+            WHY[2].fetch_add(1, Ordering::Relaxed);
+            let mut known = copied_since(copies);
+            known.extend_from_slice(flights);
+            if !differs_outside(src, read, &now, &known) {
+                WHY[3].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
             learn(src, src + len, "on the card");
         }
     }
 
-    /// The submission has landed: the fills of it the CPU did when it was
-    /// sent (upload memory, place, length) compared with title memory now.
-    pub(super) fn landed_cpu(cpu: &[(usize, usize, usize)]) {
+    /// The bytes of title memory our copies wrote last (`Step::Copy` and the
+    /// like, done while a submission is prepared), and how many were noted
+    /// before them.
+    static COPIES: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> =
+        Mutex::new((0, std::collections::VecDeque::new()));
+
+    /// Copies noted at most: those of a few frames.
+    const COPIES_KEPT: usize = 1 << 15;
+
+    /// A copy of ours has put bytes at `[at, at + len)` of title memory.
+    pub(super) fn copied(at: usize, len: usize) {
+        if !asked() {
+            return;
+        }
+        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        if copies.1.len() == COPIES_KEPT {
+            copies.1.pop_front();
+            copies.0 += 1;
+        }
+        copies.1.push_back((at, at + len));
+    }
+
+    /// How many copies were noted so far.
+    pub(super) fn copies() -> u64 {
+        let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.0 + copies.1.len() as u64
+    }
+
+    /// The bytes copies of ours wrote behind the first `copies`.
+    fn copied_since(copies: u64) -> Vec<(usize, usize)> {
+        let all = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        all.1.iter().skip(copies.saturating_sub(all.0) as usize).copied().collect()
+    }
+
+    /// Whether what was read at `at` differs from what is there now outside
+    /// `known`.
+    fn differs_outside(at: usize, read: &[u8], now: &[u8], known: &[(usize, usize)]) -> bool {
+        let mut left = vec![true; read.len()];
+        for &(from, to) in known {
+            let (from, to) = (from.max(at) - at, to.min(at + read.len()).saturating_sub(at));
+            if from < to {
+                left[from..to].fill(false);
+            }
+        }
+        left.iter().zip(read.iter().zip(now)).any(|(left, (a, b))| *left && a != b)
+    }
+
+    /// The card has run the submission, and nothing it or those beside it
+    /// wrote is in title memory yet: what that held at the places of the
+    /// fills the CPU did, when the submission was taken, compared with it
+    /// now. (No flight ahead of it writes there.) What copies of ours put
+    /// there since it was taken (those behind the first `copies`) is not
+    /// something the title wrote late.
+    pub(super) fn landing_cpu(cpu: &[(usize, Box<[u8]>)], copies: u64) {
         let mut now = Vec::new();
-        for &(dst, src, len) in cpu {
+        let mut copied: Option<Vec<(usize, usize)>> = None;
+        for (src, read) in cpu {
             now.clear();
-            now.resize(len, 0);
-            if !crate::host::read_into(src as *const u8, &mut now) {
+            now.resize(read.len(), 0);
+            if !crate::host::read_into(*src as *const u8, &mut now) {
                 continue;
             }
-            // SAFETY: the submission's upload memory, alive until its lists
-            // are reset, after this.
-            let read = unsafe { std::slice::from_raw_parts(dst as *const u8, len) };
             COUNTS[4].fetch_add(1, Ordering::Relaxed);
-            if now == read {
+            if now[..] == read[..] {
+                continue;
+            }
+            WHY[0].fetch_add(1, Ordering::Relaxed);
+            let copied = copied.get_or_insert_with(|| copied_since(copies));
+            if !differs_outside(*src, read, &now, copied) {
+                WHY[1].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             COUNTS[5].fetch_add(1, Ordering::Relaxed);
-            learn(src, src + len, "on the CPU");
+            learn(*src, src + read.len(), "on the CPU");
         }
     }
 
+    /// Since the last frame-rate line: fills done on the CPU found with other
+    /// bytes at landing, and those that are all copies of ours; fills done on
+    /// the card found with other bytes, and those that are all what the
+    /// flights that landed together wrote.
+    pub(super) static WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
     fn learn(from: usize, to: usize, by: &str) {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = pages.get_or_insert_with(Default::default);
-        for page in from / PAGE..to.div_ceil(PAGE) {
-            if pages.insert(page) {
-                COUNTS[3].fetch_add(1, Ordering::Relaxed);
-                tracing::info!(
-                    page = format_args!("{:#x}", page * PAGE),
-                    fill = format_args!("{from:#x}+{:#x}", to - from),
-                    by,
-                    "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
-                     there wait from now on"
-                );
-            }
+        let pages = pages.get_or_insert_default();
+        for page in pages_of(from, to) {
+            let known = pages.all.get(&page).map(|l| (l.waits, l.most));
+            let most = match known {
+                Some((true, _)) => continue,
+                Some((false, most)) => (most * MORE).min(MOST),
+                None => FIRST,
+            };
+            pages.all.insert(page, Learned { waits: true, quiet: 0, most });
+            pages.waiting += 1;
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                page = format_args!("{:#x}", page * PAGE),
+                fill = format_args!("{from:#x}+{:#x}", to - from),
+                by,
+                again = known.is_some(),
+                "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills there \
+                 wait from now on, until it has not been so for a while"
+            );
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Bytes that differ only where our copies or the flights wrote are
+        /// not the title's.
+        #[test]
+        fn what_copies_and_flights_wrote_is_not_the_titles() {
+            let read = [0u8; 16];
+            let mut now = read;
+            now[4..8].fill(1);
+            assert!(differs_outside(0x1000, &read, &now, &[]));
+            assert!(!differs_outside(0x1000, &read, &now, &[(0x1004, 0x1008)]));
+            assert!(!differs_outside(0x1000, &read, &now, &[(0xff0, 0x1006), (0x1006, 0x2000)]));
+            assert!(differs_outside(0x1000, &read, &now, &[(0x1004, 0x1007), (0x1010, 0x1020), (0xf00, 0x1000)]));
+        }
+
+        /// A page learned is forgotten after enough waits in a row that
+        /// nothing was written there in, and waits longer when it is learned
+        /// again. (Pages of its own: the set is the process's.)
+        #[test]
+        fn a_page_nothing_is_written_late_in_is_forgotten() {
+            const AT: usize = 0x7_5550_0000_0000;
+            let page = AT / PAGE;
+            assert!(!written(AT, AT + 16));
+            learn(AT + 8, AT + 24, "in a test");
+            assert!(written(AT, AT + 16) && written(AT - 4, AT + 4) && !written(AT + PAGE, AT + PAGE + 16));
+            for _ in 1..FIRST {
+                quiet([(page, false)]);
+            }
+            assert!(written(AT, AT + 16));
+            // Written in a wait: counted from there.
+            quiet([(page, true)]);
+            for _ in 1..FIRST {
+                quiet([(page, false), (page + 1, false)]);
+            }
+            assert!(written(AT, AT + 16));
+            quiet([(page, false)]);
+            assert!(!written(AT, AT + 16), "forgotten");
+            learn(AT, AT + 16, "in a test");
+            for _ in 0..FIRST {
+                quiet([(page, false)]);
+            }
+            assert!(written(AT, AT + 16), "waits longer");
+            for _ in 0..FIRST * (MORE - 1) {
+                quiet([(page, false)]);
+            }
+            assert!(!written(AT, AT + 16));
+        }
+    }
+}
+
+/// [`late::copied`].
+pub(super) fn copied_late(at: usize, len: usize) {
+    late::copied(at, len);
+}
+
+/// Whether places the title writes late are looked for ([`late`]).
+pub(super) fn learns() -> bool {
+    late::on()
+}
+
+/// [`late::waited`].
+pub(super) fn waited_late() {
+    late::waited();
 }
 
 /// Why a submission is refused for [`late`].
@@ -860,12 +1132,18 @@ impl Taken {
         })
     }
 
+    /// The card has run the submission; nothing that lands with it is in
+    /// title memory yet.
+    pub(super) fn landing(&self) {
+        late::landing_cpu(&self.cpu, self.copies);
+    }
+
     /// The submission has run and landed: the list and its buffer are free.
-    pub(super) fn landed(self) {
+    /// `flights`: what those that landed with it wrote.
+    pub(super) fn landed(self, flights: &[(usize, usize)]) {
         if let Some(back) = &self.own.back {
-            late::landed(&self.sent, back);
+            late::landed(&self.sent, back, self.copies, flights);
         }
-        late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -913,11 +1191,16 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        if late::on()
-            && does.iter().any(|d| matches!(d, Does::Fill { src, len, .. } if late::written(*src, *src + *len)))
-        {
-            late::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(WRITTEN_LATE);
+        if late::on() && late::waiting() > 0 {
+            let known = |d: &Does| match *d {
+                Does::Fill { src, len, asked, .. } if late::written(src, src + len) => Some((src, len, asked)),
+                _ => None,
+            };
+            if does.iter().any(|d| known(d).is_some()) {
+                late::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                late::refused(does.iter().filter_map(known));
+                return Err(WRITTEN_LATE);
+            }
         }
         let by_order = placed_order();
         let chosen = plan(&does, stage(), by_order, &mut None);
@@ -1114,22 +1397,24 @@ impl Host {
         spent.end();
         let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
             chosen.iter().map(|&(i, _)| steps[i]).collect();
-        // The fills left to the CPU: done when the submission is prepared,
-        // into upload memory that holds them until its lists are reset.
+        // The fills left to the CPU, done when the submission is prepared:
+        // what is at their places now (each once).
         let mut cpu = Vec::new();
         if late::on() {
+            let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
             for list in runs {
                 let at = std::ptr::from_ref::<HostList>(list) as usize;
                 for (i, step) in list.deferred().copies.iter().enumerate() {
-                    if let &Step::Fill(dst, src, len, _) = step
+                    if let &Step::Fill(_, src, len, _) = step
                         && !steps.contains(&(at, i))
+                        && seen.insert((src, len))
                     {
-                        cpu.push((dst, src, len));
+                        cpu.extend(late::now(src, len));
                     }
                 }
             }
         }
-        Ok(Some(Taken { own, steps, copied, sent, cpu }))
+        Ok(Some(Taken { own, steps, copied, sent, cpu, copies: late::copies() }))
     }
 
     /// A list of ours open for recording, and its buffer.
@@ -1189,18 +1474,30 @@ pub(super) fn log(frames: f64) {
         let c: Vec<f64> = late::COUNTS
             .iter()
             .enumerate()
-            .map(|(i, c)| if i == 3 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
+            .map(|(i, c)| if i == 3 || i == 6 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
             .collect();
         tracing::info!(
             "card steps, places the title writes after sending (VICTORY_CARD_STEPS_LEARN), per frame: {:.1} fills on the card \
              and {:.1} on the CPU compared at landing, {:.2} and {:.2} found written again, {:.2} submissions waited for a \
-             learned page; {} pages learned",
+             learned page ({:.2} fills of theirs written in the wait); {} pages learned, {} forgotten again, {} waited for now",
             c[0],
             c[4],
             c[1],
             c[5],
             c[2],
-            late::COUNTS[3].load(Ordering::Relaxed)
+            c[7],
+            late::COUNTS[3].load(Ordering::Relaxed),
+            late::COUNTS[6].load(Ordering::Relaxed),
+            late::waiting()
+        );
+        let w: Vec<f64> = late::WHY.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "card steps, fills whose place held other bytes at landing, per frame: {:.2} on the CPU, {:.2} of them all copies \
+             of ours behind them; {:.2} on the card, {:.2} of them all what the flights that landed with them or copies wrote",
+            w[0],
+            w[1],
+            w[2],
+            w[3]
         );
     }
     #[cfg(feature = "diagnostics")]
