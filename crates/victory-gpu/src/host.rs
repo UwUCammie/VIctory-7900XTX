@@ -726,14 +726,24 @@ pub(crate) fn bury_lag() -> u64 {
 }
 
 /// Background dropper for retired host objects so `victory-relay` does not
-/// block dropping thousands of COM `ID3D12Resource` references per frame.
+/// block dropping thousands of COM `ID3D12Resource` references per frame
+/// (the fork's PR #63). `VICTORY_BURY_ASIDE=0`: dropped by the caller, as
+/// before. While more than [`BURY_MOST`] objects wait for that thread the
+/// caller drops its own: what waits to be dropped holds the card's memory
+/// (readmet3xt-lab/foxhound v0.8 4349ab56, where the switch comes from).
 fn bury_sender() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>> {
     static TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
     TX.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return None;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
         match std::thread::Builder::new().name("victory-bury".into()).spawn(move || {
             while let Ok(batch) = rx.recv() {
+                let _dropping = crate::timeline::span("retired objects dropped");
+                let n = batch.len() as u64;
                 drop(batch);
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
             }
         }) {
             Ok(_) => Some(tx),
@@ -742,6 +752,15 @@ fn bury_sender() -> Option<&'static std::sync::mpsc::Sender<Vec<(u64, Retired)>>
     })
     .as_ref()
 }
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]); the most there were, and how often the caller dropped its own
+/// because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires (some 20,000 slot
+/// references).
+const BURY_MOST: u64 = 1_000_000;
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
@@ -760,12 +779,31 @@ fn bury(finished: u64) {
     if ready.is_empty() {
         return;
     }
-    if let Some(tx) = bury_sender() {
-        if tx.send(ready).is_err() {
-            // Channel closed at shutdown; drop inline.
+    match bury_sender() {
+        Some(tx) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = ready.len() as u64;
+            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+            BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+            // Channel closed at shutdown: dropped here.
+            if let Err(back) = tx.send(ready) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
         }
-    } else {
-        drop(ready);
+        sender => {
+            if sender.is_some() {
+                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(ready);
+        }
     }
 }
 
