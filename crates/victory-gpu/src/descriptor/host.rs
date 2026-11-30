@@ -3152,6 +3152,100 @@ impl HostHeap {
         }
     }
 
+    /// Overwrites released dynamic descriptor slots (and any active raw twins)
+    /// with null descriptors in one batched `CopyDescriptors` call, while the
+    /// slots are still reserved in `DynamicSlots` and before their kept
+    /// resources are retired. Prevents out-of-bounds or stale dynamic-indexed
+    /// reads from faulting on freed/swept GPUVM allocations.
+    pub(crate) fn null_dynamic_many(&self, entries: &[(u32, u32)]) {
+        if self.sampler || entries.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let Some((null_tex, null_buf, run_cap)) = null_runs() else { return };
+        struct NullScratch {
+            to_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+            to_sizes: Vec<u32>,
+            from_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+            from_sizes: Vec<u32>,
+        }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<NullScratch> = const {
+                std::cell::RefCell::new(NullScratch {
+                    to_starts: Vec::new(),
+                    to_sizes: Vec::new(),
+                    from_starts: Vec::new(),
+                    from_sizes: Vec::new(),
+                })
+            };
+        }
+        SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.to_starts.clear();
+            s.to_sizes.clear();
+            s.from_starts.clear();
+            s.from_sizes.clear();
+            let limit = self.count + self.dynamic;
+            for &(first, n) in entries {
+                if first < self.count || first >= limit || n == 0 {
+                    continue;
+                }
+                let n = n.min(limit - first);
+                let mut pos = first;
+                let mut left = n;
+                while left > 0 {
+                    let chunk = left.min(run_cap);
+                    s.to_starts.push(self.cpu(pos));
+                    s.to_sizes.push(chunk);
+                    s.from_starts.push(null_tex);
+                    s.from_sizes.push(chunk);
+                    pos += chunk;
+                    left -= chunk;
+                }
+                if !self.twins.is_empty() && self.raw > 0 {
+                    let end = first + n;
+                    let mut w = (first as usize) >> 6;
+                    let last_w = ((end - 1) as usize) >> 6;
+                    while w <= last_w && w < self.twins.len() {
+                        let lo = if w == ((first as usize) >> 6) { (first as usize) & 63 } else { 0 };
+                        let hi = if w == last_w { (((end - 1) as usize) & 63) + 1 } else { 64 };
+                        let width = hi - lo;
+                        let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+                        let mut bits = self.twins[w].fetch_and(!mask, std::sync::atomic::Ordering::Relaxed) & mask;
+                        while bits != 0 {
+                            let b0 = bits.trailing_zeros();
+                            let shifted = bits >> b0;
+                            let run = shifted.trailing_ones();
+                            let run_mask = if run == 64 { u64::MAX } else { ((1u64 << run) - 1) << b0 };
+                            bits &= !run_mask;
+                            let idx = (w as u32) * 64 + b0;
+                            s.to_starts.push(self.cpu(self.raw + idx));
+                            s.to_sizes.push(run);
+                            s.from_starts.push(null_buf);
+                            s.from_sizes.push(run);
+                        }
+                        w += 1;
+                    }
+                }
+            }
+            if !s.to_starts.is_empty() {
+                // SAFETY: reserved dynamic slots in our shader-visible view heap
+                // and pre-initialized static null descriptors; equal counts.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        s.to_starts.len() as u32,
+                        s.to_starts.as_ptr(),
+                        Some(s.to_sizes.as_ptr()),
+                        s.from_starts.len() as u32,
+                        s.from_starts.as_ptr(),
+                        Some(s.from_sizes.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        });
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned). The lists give theirs back in runs ([`HostHeap::release_many`]);
     /// this is the single run's, for the tests.
@@ -7109,27 +7203,26 @@ struct ListView {
     listed: Listed,
 }
 
-/// Static non-shader-visible CPU descriptors for null views so [`HostHeap::make_null`]
-/// and [`HostHeap::clear_twin`] copy directly (and batch into [`TABLE_BATCH`]) instead
-/// of calling `CreateShaderResourceView` + `CopyDescriptorsSimple` every time.
-/// Slot 0: null 2D texture SRV (`null_view`). Slot 1: null raw buffer SRV (`null_buffer_view`).
-fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    struct NullDescs {
-        start: usize,
-        step: usize,
-        _heap: ID3D12DescriptorHeap,
-    }
-    // SAFETY: non-shader-visible CPU descriptor heap is read-only after init.
-    unsafe impl Send for NullDescs {}
-    // SAFETY: as above.
-    unsafe impl Sync for NullDescs {}
+const NULL_RUN: u32 = 256;
+
+struct NullDescs {
+    start: usize,
+    step: usize,
+    _heap: ID3D12DescriptorHeap,
+}
+// SAFETY: non-shader-visible CPU descriptor heap is read-only after init.
+unsafe impl Send for NullDescs {}
+// SAFETY: as above.
+unsafe impl Sync for NullDescs {}
+
+fn null_descs() -> Option<&'static NullDescs> {
     static NULLS: std::sync::OnceLock<Option<NullDescs>> = std::sync::OnceLock::new();
-    let nulls = NULLS
+    NULLS
         .get_or_init(|| {
             let host = host()?;
             let desc = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2,
+                NumDescriptors: NULL_RUN * 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 NodeMask: 0,
             };
@@ -7139,14 +7232,36 @@ fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
             let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
             let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
                 as usize;
-            null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start });
-            null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step });
+            for i in 0..NULL_RUN as usize {
+                null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step });
+                null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (NULL_RUN as usize + i) * step });
+            }
             Some(NullDescs { start, step, _heap: heap })
         })
-        .as_ref()?;
+        .as_ref()
+}
+
+/// Static non-shader-visible CPU descriptors for null views so [`HostHeap::make_null`]
+/// and [`HostHeap::clear_twin`] copy directly (and batch into [`TABLE_BATCH`]) instead
+/// of calling `CreateShaderResourceView` + `CopyDescriptorsSimple` every time.
+/// `which == 0`: null 2D texture SRV (`null_view`). `which == 1`: null raw buffer SRV (`null_buffer_view`).
+fn null_desc(which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let nulls = null_descs()?;
+    let slot = if which == 0 { 0 } else { NULL_RUN as usize };
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: nulls.start + which as usize * nulls.step,
+        ptr: nulls.start + slot * nulls.step,
     })
+}
+
+/// Contiguous runs of `NULL_RUN` null texture SRVs and `NULL_RUN` null raw
+/// buffer SRVs for batched [`HostHeap::null_dynamic_many`].
+fn null_runs() -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, u32)> {
+    let nulls = null_descs()?;
+    Some((
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.start },
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: nulls.start + NULL_RUN as usize * nulls.step },
+        NULL_RUN,
+    ))
 }
 
 /// Whether descriptor copies and resource retirements for a fresh dynamic table

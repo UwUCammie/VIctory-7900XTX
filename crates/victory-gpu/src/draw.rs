@@ -658,10 +658,13 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        if !self.dynamic.is_empty() {
+            crate::descriptor::null_dynamic_many(&self.dynamic);
+        }
         if !self.tables_gone && !self.kept_dynamic.is_empty() {
             crate::host::retire_resources(self.kept_dynamic.drain(..));
         }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
     }
 }
 
@@ -681,11 +684,18 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        // Null dynamic slots while they are still reserved and `kept_dynamic`
+        // holds their resources alive, then retire `kept_dynamic` (so any
+        // already-in-flight shader completes before COM refs drop), then return
+        // the nulled slots to `DynamicSlots`.
+        crate::descriptor::null_dynamic_many(&self.dynamic);
+        if !self.kept_dynamic.is_empty() {
+            crate::host::retire_resources(self.kept_dynamic.drain(..));
+        }
         // (One hold of each heap's lock for the list's runs, not one for
         // every table made: the frame asks for 12,500 of them. leotux 26c0cbf.)
         crate::descriptor::release_dynamic_many(&self.dynamic);
         self.dynamic.clear();
-        self.kept_dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();

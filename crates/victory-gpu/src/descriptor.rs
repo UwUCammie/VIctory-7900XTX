@@ -871,6 +871,33 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// `descriptor/host.rs`'s `null_at`) is not touched here — a slot given
 /// back is one the next table may make afresh, and one not made is nulled
 /// where it is made.
+/// Overwrites a list's released dynamic descriptor slots (and active raw twins)
+/// with null descriptors before their kept resources are retired and slots
+/// returned to `DynamicSlots`.
+#[cfg(windows)]
+pub(crate) fn null_dynamic_many(entries: &[(usize, u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let heap = entries[i].0;
+        batch.clear();
+        while i < entries.len() && entries[i].0 == heap {
+            batch.push((entries[i].1, entries[i].2));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.null_dynamic_many(&batch);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn release_dynamic_many(entries: &[(usize, u32, u32)]) {
     if entries.is_empty() {
