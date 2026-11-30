@@ -1744,6 +1744,55 @@ frames show nothing wrong (no black blocks, nothing missing), but they are not t
 pictures. Real refusals were not counted (`victory shaders` over all 25,790 was not run).
 Not merged; the pull request left open with these numbers.
 
+### The fork's pull requests 48-52 together: less processor, the card sets the pace (UwUCammie, runs 340-343, 2026-11-30)
+
+Five pull requests on the processor's side, none behind a switch but 50's
+(`VICTORY_BCPACK_OLD=1`), so measured as whole runs, all five merged together in a
+worktree:
+
+- 48: dynamic slots' resources kept without locks, dynamic CBVs and their raw twins written
+  in place (about 31,000 `CopyDescriptorsSimple(1)` a frame fewer, by its author's count),
+  `DynamicSlots` in 8 shards, the `LOOSE` windows cached in `FOUND_RANGES`, `Batch::flush`
+  amortized as `refresh_front` is.
+- 49: SSE2 `memmove` and small copies in `apps/victory/src/memcpy.rs`, `texture::digest`
+  unrolled (the same 128 bits, so the texture store stays valid), `Shadow`'s hot fields in its
+  first cache lines, the submission's scan fused with `ask_once`, a per-thread cache before
+  `defer_refresh`'s lock.
+- 50: a bit-exact AVX2/BMI2 BCPack decoder (from elaboratecl/VIctory-AMD-4K) with the
+  BC7 modes 4/5 rotation fix.
+- 51: `watch::Notes::all_below` skips the shards nothing was written in, without their lock.
+- 52: `victory_safe_copy` in AVX2 (we build for x86-64-v3, so it is the one used), fault
+  exits kept.
+
+Unit tests under Wine: 500 pass, 5 fail, and the same 5 fail on the branch without them
+(`views_are_made_beside_the_heap_and_copied_in`, three of `watch`, one of `timeline::report`);
+`memcpy::tests` 2/2, `victory-formats` bcpack 13/13.
+
+Town as in the section above (the same line, 300 s read from 150 s), the runs one after
+the other:
+
+| Run | Build | ms a frame (median) | Draws | Against run 341 at the same draws | Processors busy | List threads |
+|---|---|---|---|---|---|---|
+| 340 | with 48-52 | 26.1 | 6,478 | -0.43 ± 0.60 ms | 10.8 | 50 % each |
+| 341 | the branch | 26.8 | 6,645 | | 11.4 | 55 % each |
+| 342 | with 48-52 | 25.6 | 6,747 | -0.48 ± 0.61 ms | 10.7 | 50 % each |
+
+The processors do about 6 % less for the same walk, but the frame is barely shorter: the
+card is busy 90-92 % of the time for the process in all three, where it was about 80 % in
+runs 309-315. The pace is now mostly the card's (its own count says 100 %). The three runs
+of today are also about 0.5-1 ms shorter than yesterday's at the same draws (run 341
+against 339 and 334), with nothing changed but a reboot.
+
+Boat mission (run 343, frames 2 apart around the mangrove pan, 7,800 to 8,800): the left
+trees are there in every kept frame through the subtitle's change ("À te contrôler." to
+"Mec, c'est l'avion ?", frames 8,613-8,639), 0 null raw twins of 517 a frame not on 16
+bytes. No card hang in the four runs. Merged (0ba3961f, 36ac59c4, 3183a710, f401f80c,
+651822de).
+
+The lamp-post shadows' flicker (#43) and the character's shadow as a rectangle (#44) were
+gone in runs 340 and 341 alike, so not by these: most likely by pull request 45 (null raw
+twins, above), not isolated by a run with `VICTORY_TWIN_EXACT=0`.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
