@@ -1998,6 +1998,41 @@ pass with the three new tests, the branch's 4 fail, and
 `ask_one_wave_groups_by_reservation_and_caches_unwatched` once (it passes alone, 3 of 3). No
 card hang in the sixteen runs.
 
+### mimalloc and `VICTORY_TEXTURE_HASH_EVERY`: the fork's pull request 64 (UwUCammie, runs 374-375, 2026-11-30)
+
+Two of issue #58's leads, both off unless asked, so merged without changing the default
+build or run:
+
+- **mimalloc for our own Rust code**, a build feature: `cargo xwin build ... --features
+  diagnostics,mimalloc`. `crates/victory-gpu/src/heap.rs` picks mimalloc or the system's
+  allocator once, at the first allocation, without allocating (`VICTORY_ALLOCATOR=system`:
+  the process heap, as before, in the same binary). `override` is off: the title, its CRT,
+  vkd3d-proton and the driver keep Wine's process heap. In diagnostics builds `copystat`'s
+  counting allocator wraps it, so `OWN` and the big blocks are still counted. Every
+  `Box::into_raw`/`from_raw` pair of ours stays in our code (checked: none is freed by the
+  title or with `HeapFree`).
+- **`VICTORY_TEXTURE_HASH_EVERY=<n>`**: how many frames between the hash checks of a guarded
+  texture, 8 by default (the constant before). With `VICTORY_AB=<s>,VICTORY_TEXTURE_HASH_EVERY`
+  it alternates the given value (64 when none) with 8.
+
+Town, one run per allocator with the same binary (300 s read from 150 s), each with
+`VICTORY_AB=10,VICTORY_TEXTURE_HASH_EVERY`:
+
+| Run | Allocator | ms a frame (median of 5 s lines) | Draws | Hash every 64 against 8 (`ab-fit.py`) | Processors busy | RssAnon |
+|---|---|---|---|---|---|---|
+| 374 | mimalloc | 26.1 | 7,273 | +0.19 ± 0.23 ms | 11.0 | 7.4 GB |
+| 375 | system | 26.8 | 7,254 | -0.47 ± 0.27 ms | 10.9 | 6.8 GB |
+
+mimalloc against the system's allocator at the same draws: -1.05 ± 0.73 ms, under two
+standard errors from one pair of runs, with 0.6 GB more of anonymous memory; the card's
+gfx engine was 93 and 91 % busy, so the pace is still the card's. Hashing every 64th frame
+instead of every 8th: nothing either way. Texture refreshes cost only 3.8-4.4 ms a frame
+over all threads here, against 31 ms in its author's outdoor scene, where 64 gave 18.7. Its
+author measured mimalloc at 49.5 against 53.8 ms a frame on an RX 7900 XT. No card hang.
+Neither is put in `play-1080p.sh`. Issue #58's point 6 (foxhound pull request 83: hashing
+idle textures less often, back to 8 at the first write) is still the better form of the
+second one.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
