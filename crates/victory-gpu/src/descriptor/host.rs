@@ -26,12 +26,8 @@ impl Slots {
     }
 
     fn put(&self, slot: u32) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let bit = 1 << (slot % 64);
-        if let Some(bits) = self.0.get(slot as usize / 64)
-            && bits.load(Acquire) & bit == 0
-        {
-            bits.fetch_or(bit, AcqRel);
+        if let Some(bits) = self.0.get(slot as usize / 64) {
+            bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
         }
     }
 
