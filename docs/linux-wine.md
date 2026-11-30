@@ -521,6 +521,32 @@ frames a second, the picture there. The card then has something of ours queued 9
 frame (its graphics engine works 84 % of the time), and the submitting thread works 28.8 ms
 of the 31.2: both are close to being the wall.
 
+### The world's speed above 30 (runs 346-347, 2026-11-30, issue #53)
+
+Leslie-d-a/VIctory-NVIDIA-HWRT `aa41c03a` caps its launcher at 30 because "the title steps its
+world by at least 1/30 s a frame, so uncapped the game ran fast (1.7x at 50 fps indoors)". In
+that tree that is true: `play-foxhound.ps1` sets `VICTORY_FRAME_INTERVAL_US` (our clock only),
+and only `VICTORY_FRAME_INTERVAL_MS` patches the title's rate, so its timers keep their 1/30 s
+shortest step (+0x2241fd0, `crates/victory-loader/src/frame_rate.rs`). `play-1080p.sh` sets
+`VICTORY_FRAME_INTERVAL_MS=16.667`: all three reads are patched in every run (the log's "3 of 3
+reads of its setting patched"), the shortest step becomes 1/60 s, and our clock never begins a
+frame sooner than that.
+
+Measured: the boat mission from a copy of our save, everything else as in `play-1080p.sh`, with
+`VICTORY_TIMER_LOG=1` (the title's seven timers once a second against our wall clock), seconds
+100 to 240:
+
+| Run | `VICTORY_FRAME_INTERVAL_MS` | Frame | Game time / wall time (timers 1-4, 6) | Timers 0, 5 |
+|---|---|---|---|---|
+| 346 | 16.667 | 24.2 ms (41.4 fps) | **1.0049** | 1.0000 |
+| 347 | 33.333 | 33.8 ms (29.6 fps) | **1.0325** | 1.0000 |
+
+So the world does not run fast above 30 here: at 16.667 it keeps to the wall clock within
+0.5 %, by 20 s windows 0.993 to 1.020. At 33.333 it is 3.3 % ahead (1.021 to 1.052 by
+windows): the 1/30 s floor rounds up every frame that our clock ends a little under 33.3 ms,
+which is how the title behaves at its own 30 as well. FPS figures measured with 16.667, and
+comparisons between the two settings, describe the game at the same speed.
+
 ### More of the title's buffers' copies in the card's memory
 
 The host copy of a title buffer lies in the card's memory, and what shaders wrote in it is
