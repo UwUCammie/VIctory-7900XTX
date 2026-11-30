@@ -84,6 +84,11 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
+    if at != 0 {
+        // (Refusals of the write watch kept for these addresses go:
+        // `VICTORY_REFUSED_KEEP`.)
+        crate::watch::watched_memory_made(at, len);
+    }
     (at != 0).then_some(at)
 }
 

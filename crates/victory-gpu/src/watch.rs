@@ -891,6 +891,15 @@ fn refusals_given(at: usize, len: usize) {
     GIVEN_TOLD.store(g.0, Release);
 }
 
+/// Write-watched memory of our own came to be at `[at, at + len)`, which no
+/// [`title_memory_allocated`] tells of (`crate::upload`'s arenas, the
+/// directory's of `crate::memory`): what the kernel refused of those
+/// addresses before, when they were other memory's or nobody's, is asked
+/// again. A copy told "not watched" from a kept refusal stays so for good.
+pub(crate) fn watched_memory_made(at: usize, len: usize) {
+    refusals_given(at, len);
+}
+
 /// Accesses this thread's refusal cache after applying any epoch rollover or
 /// overlapping allocation invalidations from [`GIVEN`].
 fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) -> T) -> T {
@@ -7994,6 +8003,72 @@ mod rearm_tests {
         unsafe {
             VirtualFree(plain as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    /// Memory the kernel refused, given up, and write-watched memory made at
+    /// the same address: once told of, the kept refusal is gone and the
+    /// kernel answers, with the page written since.
+    #[test]
+    fn refused_keep_asks_again_where_watched_memory_took_the_address() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // (Another test's thread may take the address in between, or tell of
+        // an allocation while the kernel is asked: tried a few times.)
+        for _ in 0..16 {
+            // SAFETY: a plain private allocation of our own.
+            let plain = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+            assert!(plain != 0);
+            let (first, last) = (plain / PAGE, (plain + 2 * BLOCK) / PAGE);
+            refusals(|r| r.clear());
+            assert!(kernel_written(first, last).is_none());
+            let kept = refusals(|r| r.contains(&(first, last)));
+            title_memory_freed(plain, 0);
+            // SAFETY: our allocation; then the same address asked for again, write-watched.
+            let again = unsafe {
+                VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+                VirtualAlloc(plain as *const _, 2 * BLOCK, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            if again != plain || !kept {
+                if again != 0 {
+                    // SAFETY: our allocation.
+                    unsafe { VirtualFree(again as *mut _, 0, MEM_RELEASE) };
+                }
+                continue;
+            }
+            // Giving the memory up alone does not ask the kernel again...
+            assert!(refusals(|r| r.contains(&(first, last))), "a kept refusal outlives the memory's release");
+            // ...being told of the memory made there does.
+            title_memory_allocated(plain, 2 * BLOCK);
+            assert!(!refusals(|r| r.contains(&(first, last))), "memory given at the address must drop the kept refusal");
+            // (What fresh memory counts as written is taken first.)
+            assert!(kernel_written(first, last).is_some(), "write-watched memory at the address is asked of the kernel again");
+            // SAFETY: committed read-write memory of our own.
+            unsafe { ((plain + BLOCK) as *mut u8).write(0x5a) };
+            let written = kernel_written(first, last).expect("and again");
+            assert!(written.iter().any(|w| w.0 == first + 1), "and its written page is told: {written:?}");
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE) };
+            return;
+        }
+        panic!("the address was never had again in 16 tries");
+    }
+
+    /// Write-watched memory of our own (an upload arena): told to the kept
+    /// refusals as the title's is.
+    #[test]
+    fn refused_keep_is_told_of_our_own_watched_memory() {
+        let (first, last) = (0x45670usize, 0x45674usize);
+        refusals(|r| r.clear());
+        // (As a refusal the kernel gave: the range's vicinity marked, then kept.)
+        for _ in 0..16 {
+            remember_refusal(first, last, ALLOCATIONS_TOLD.load(std::sync::atomic::Ordering::SeqCst));
+            if refusals(|r| r.contains(&(first, last))) {
+                break;
+            }
+        }
+        assert!(refusals(|r| r.contains(&(first, last))));
+        watched_memory_made(first * PAGE, (last - first) * PAGE);
+        assert!(!refusals(|r| r.contains(&(first, last))), "our own watched memory at the address must drop the kept refusal");
     }
 
     #[test]
