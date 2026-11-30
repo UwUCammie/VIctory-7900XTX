@@ -2152,6 +2152,165 @@ switch: on first; for switches read through `ab::pick`); `VICTORY_POP_SAVE=blips
 around blips only (in town lone blocks are in ~70 % of frames, and used up the 200 sets in
 13 s in run 389).
 
+### Kept write-watch refusals in, guards set ahead out: the fork's pull request 69 (UwUCammie, issue #59, runs 391-444, 2026-11-30)
+
+UwUCammie's pull request 69 takes sources 1 and 3 of issue #59, each behind a switch read through
+`ab::pick`, both on by default:
+
+- `VICTORY_REFUSED_KEEP` (`=0`: every asking goes to the kernel, as before): the page ranges
+  `GetWriteWatch` refuses are kept per thread for 64 frames and not asked again; memory given
+  to the title there (`title_memory_allocated`) drops them, with VIctory-NVIDIA #3779's count
+  of allocations read before the kernel is asked and checked before the range is kept.
+- `VICTORY_GUARD_BATCH`: the view-memory ranges a submission refreshes are guarded in one
+  pass on the submitting thread, right after its asking (`watch::guard_ahead`, after
+  foxhound's pull request 80), the ranges held together, the written blocks noted in the
+  journal and published, so that the refreshes find them by their bits.
+
+**Landed: `VICTORY_REFUSED_KEEP` alone** (`2b38c3cf`, UwUCammie's code as it is in the pull
+request, and `d18e642a`). Neither switch shortens the frame; this one is seen acting, costs
+nothing measured, and leaves the picture as the branch has it. **`VICTORY_GUARD_BATCH` is
+not merged**: it takes waiting off the threads beside the submitting one and gives that one
+2.3 ms more processor time a frame, and the only two runs of 54 at the boat in which the
+man had no beard had both switches on (below; not shown to be its doing).
+
+**Read for a missed write** (a stale copy on screen is what either could cost):
+
+- The count of allocations does close the race between the kernel's refusal and the keeping.
+  The asker reads the count, asks, marks the range's megabytes, checks the count, keeps; an
+  allocation is made, counted, looked up among the marks, listed. A stale refusal that stays
+  would need the count's bump after the check and the look before the mark, which the two
+  orders forbid.
+- Memory freed and allocated again at the same address: freeing only makes more refusals
+  true; the allocation drops what is kept (the marks are never cleared). Under Wine a refusal
+  can turn into an answer only through a new reservation with write watch, and the title
+  gets those from `XMemVirtualAlloc` alone, which tells.
+- One gap, closed (`d18e642a`): write-watched memory of our own (`upload::reserve`: the
+  lists' upload arenas, `memory.rs`'s directory and arenas) was told to nobody. It is now
+  (`watch::watched_memory_made`). A copy told "not watched" from a kept refusal stays so for
+  good and is copied whole at every refresh.
+- `guard_ahead` takes its locks in the order `writes` and `guard` do, with
+  `VICTORY_PORT_GUARD=0` as with `=1` and `VICTORY_PORT_JOURNAL=1`, and publishes a block only
+  after its note is in the journal, both with the ranges held: no missed write was found in
+  it by reading. It differs from a refresh's own asking in that the kernel is not asked
+  first, that it guards a copy's whole span and not only what the refreshes ask about, and
+  that the guards' lock (`VICTORY_PORT_GUARD=0`) is not let go between ranges while, past 32
+  ranges, everything is held for the pass.
+
+Unit tests under Wine (the test prefix, one thread): the pull request's and two added
+(`refused_keep_asks_again_where_watched_memory_took_the_address`,
+`refused_keep_is_told_of_our_own_watched_memory`) pass with `VICTORY_PORT_GUARD=0` and with
+`=1` + `VICTORY_PORT_JOURNAL=1`; what fails is what fails on the branch (3 and 5 of the
+`watch` tests). Clippy with `-D warnings`, both feature sets, and the CI are clean, for the
+whole pull request (`i59-pr69`) as for what landed.
+
+**Town** (shared save, `play-1080p.sh` settings, `VICTORY_AB=10` with both switches: runs 391
+and 392 of 600 s, the order reversed in 392; run 393 of 450 s with the pop watch and a
+timeline). `ab-fit.py <log> 150` for the frame, `phase-lines.py` for the report lines, each
+switch's frame from the runs where it is the low bit; the ranges are over the three runs:
+
+| A frame, at the same draws | `VICTORY_REFUSED_KEEP` | `VICTORY_GUARD_BATCH` |
+|---|---|---|
+| Frame | +0.56 ± 0.62 ms (run 391), -0.08 ± 0.17 (run 393) | +0.19 ± 0.30 ms (run 392) |
+| Askings the kernel refuses | 324-331 → 15-18 | unchanged |
+| Time in kernel askings, all threads | -2.1 to -3.3 ms | unchanged |
+| Texture refreshes, all threads | -2.4 to -3.6 ms | unchanged |
+| View ranges answered block by block | unchanged | 204-245 → 26-41 |
+| The refreshes' waiting for the guards | unchanged | -15 to -18 ms (19-25 → 3-6) |
+| Waits for the guards' lock, all threads | unchanged | -125 to -200, -9 to -17 ms |
+| Submitting thread: its asking | unchanged | +3.0 to +4.3 ms (2.0-2.6 → 4.8-6.6) |
+| Submitting thread: its refreshes | -0.2 to -0.6 ms | -3.5 to -4.2 ms |
+| Submitting thread worked (the three runs together) | -0.6 ± 0.3 ms | -0.6 ± 0.3 ms |
+| Submitting thread's processor time (`cpu-ticks.py`) | unchanged | +2.3 ± 0.13 ms |
+| The process's processor time, of ~270 ms | -0.1 ± 2.9, -1.7 ± 2.9 ms | +2.8 ± 3.0, -5.7 ± 2.8 ms |
+
+The card's gfx engine was 89-95 % busy, and of the timeline's twelve frames seven have "the
+card running submissions" (13-20 ms) at the head of their chain. The refusals the first
+switch saves were not the submitting thread's: nearly all of their time was inside texture
+refreshes, on other threads. The second moves the guarding from the refreshes to the
+asking, on the same thread, which then changes the protections itself instead of waiting
+for the threads beside it.
+
+**The boat mission's cutscene**, the same A/B (runs 398, 399; 280 s read from 80 s, 19
+phases each): `VICTORY_REFUSED_KEEP` -0.19 ± 0.64 ms, `VICTORY_GUARD_BATCH` -0.03 ± 0.62 ms;
+refused askings 380-390 → 12-20 a frame. The card paces there too: gfx engine 90-91 % busy,
+the submitting thread waiting 16 ms of a 26 ms frame for it.
+
+**The picture, both on against both off:**
+
+- Town, frames kept (runs 394, 395): six frames of the save's first shot, the same camera in
+  both, differ by RMSE 10-13 of 255 and 3.0-4.5 % of 16x16 blocks (the man's idle animation,
+  passing cars, leaves; walls, roof, ground and cars alike); every surface has its texture
+  on both walks.
+- The texture lateness line ("written to shown up to date"): town mean 47 ms with, 53
+  without, the same half, 90 % and 99 % marks; boat 60 ms either way.
+- Pop watch (run 393): blips in 3.19 % of frames with neither, 4.17 % with
+  `VICTORY_REFUSED_KEEP`, 3.23 % with `VICTORY_GUARD_BATCH`, 4.05 % with both; over the 5 s
+  stretches (`pop-phases.py`) +0.95 ± 1.03 points for the first and +0.13 ± 1.03 for the
+  second. The largest are 5 blocks: door frames' edges moved by a pixel for one frame.
+- The boat mission's cutscene (runs 396, 397): the same shots found by likeness, faces,
+  hair, mangroves and the boat alike. But the man had no beard in run 396, which led to
+  what follows.
+
+**The man's decorations at the boat come out wrong in one run in four, on the branch as it
+is.** The close-up 228 s into the run, 54 runs with frames kept, the builds by turns in
+the last 18 (426-443) so that each met the same conditions:
+
+| Build | Runs | Wrong at that close-up |
+|---|---|---|
+| The branch as it is (earlier sessions' runs, or both switches `=0`) | 343, 351, 358, 359, 362-365, 379; 397, 408; 426, 429, 432, 435, 438, 441 | 3 of 17: a stain on the shirt (343, 438), a bruise on the face and the stain (432) |
+| `VICTORY_REFUSED_KEEP` alone | 402, 409-414, 420-425, 427, 430, 433, 436, 439, 442 | 6 of 19: the cap's texture (409, 411, 427), the shirt hatched or blotched black (422, 425), the whole face painted green (430) |
+| `VICTORY_GUARD_BATCH` alone | 403, 415-419 | 1 of 6: the cap (415) |
+| Both | 396, 401, 404-407 | 2 of 6: no beard (396, 405) |
+| `VICTORY_LAND_ASIDE` alone (next section) | 428, 431, 434, 437, 440, 443 | 1 of 6: the shirt blotched black (440) |
+
+In the 18 runs by turns: the branch 2 of 6, `VICTORY_REFUSED_KEEP` 2 of 6,
+`VICTORY_LAND_ASIDE` 1 of 6. No build differs from the branch by more than chance (6 of 19
+against 3 of 17: p = 0.45). Twelve busy loops beside the loading (run 408) did not bring it
+on. These are decorations: the title bakes its characters' skin and decorations into
+textures of its own once, while it loads, with a pixel shader that picks its sources by
+index, and what is not on the card at that moment, or is another texture's bytes, is baked
+so for the run (`draw.rs`, `early_budgets`, `bake_exact`). Every run's bakes go with tens to
+hundreds of slots still due, the wrong ones no more than the others; their logs do not
+tell them apart. Open as its own issue; **one boat run a side no longer proves a picture**:
+a change is judged against the branch's own rate, by turns. Pictures:
+`~/Games/victory-logs/i59-pictures/` (`series-*.png`, `torso-*.png`, `beard-*.png`).
+
+`VICTORY_GUARD_BATCH` stays on the fork's branch `i59-pr69` (the whole pull request with
+`d18e642a`'s fix), and the pull request stays open for it.
+
+From run 392 on, AMD's `amd_fidelityfx_upscaler_dx12.dll` is Cyberpunk 2077's copy
+(4.1.1.2740) in `~/.local/share/victory/fidelityfx`: Forza Horizon 6's folder, where the
+lines took it from, left the disk during run 391. The log names the same provider with
+both (`4.1.2 *`, id `0xf5a5ca1e81001002`).
+
+### What was left aside, judged again; host lists landed by the helper thread (`VICTORY_LAND_ASIDE`, runs 426-445, 2026-11-30)
+
+Town and the boat are paced by the card (89-95 % and 90 % busy), so nearly every gain on
+the processors' side reads neutral there, and a change left aside for that soon conflicts
+with the branch. From today a change that is neutral on the frame is merged when four things
+hold: its mechanism is seen acting in the log's counters; nothing costs measurably (frame,
+submitting thread, processors, memory); the picture is as the branch's and the code has
+been read; and a `=0` is kept. What was held was read again (each by a reader who had not
+seen the others' verdicts) and judged by that:
+
+| Change | Where | Verdict |
+|---|---|---|
+| `VICTORY_LAND_ASIDE` (on; `=0` as before): the landed host lists are reset by the helper thread `victory-late-wait`, not by the submitting thread (TaynanGT/Vice-Tay d0766573, VIctory-NVIDIA #1298) | was `i58-held` | **merged** (`8faa78c8`). Acting: 1.7-2.3 ms a frame of resets on the helper, 0.02-0.05 on the submitting thread (runs 444, 445; 2.03 and 0.00 in runs 376-377). Frame -0.29 ± 0.22 ms (runs 376-377). Read: no list is reset while in use or left unreset (every flight put in the line pokes the helper under the line's lock; above 64 ready flights the submitting thread lands them itself), no lock added. Boat, by turns: wrong decorations in 1 run of 6, the branch 2 of 6. |
+| `VICTORY_MAPPED_BATCH` | `i58-held` | held. A new buffer's view reaches the live heap before anything has waited for its mapping (`shared_buffer`, `mapped_card_buffer`, `uav_buffer` return unwaited; `mirror_inner` puts the view in at once; the hold-back covers texture views only): a list already on the card that reads the slot by index would fault and lose the device. Not seen in a run; the frame gave nothing to set against it (-0.23 ± 0.23 ms). |
+| `VICTORY_NARROW_BARRIERS` | `i58-held` | held. No defect found by reading. But it is the card's work it would lighten, and where the card paces it read +0.06 ± 0.25 ms; and frames recorded with it lose some 743 waits a frame (the recorder does not record `Barrier`). |
+| `VICTORY_TEXTURE_IDLE_BACKOFF` | `i58-held` | held. A texture changed behind its guard can stay stale for 512 frames where it was 64 (with `VICTORY_TEXTURE_HASH_EVERY=64`); the interval is not reset when the change is found on the no-wait path (`play.sh` sets `VICTORY_TEXTURE_NO_WAIT=1`). With decorations already baked wrong one run in four, not now. |
+| `VICTORY_SKIN_FILL` | `i56-held` | held. It only adds work (a dispatch over the atlas every frame, a view, the state set again); its -0.65 ± 0.24 ms is not explained by the code; its A/B could not have shown a picture change (the atlas keeps the last fill while off). |
+| `VICTORY_FILL_PLACED_SOURCE`, `VICTORY_COPY_CLIP` | held | never fire here (0 a frame). |
+| `VICTORY_LATE_WAIT_LISTS=512` | default stays 256 | +0.26 ± 0.25 ms, nothing seen acting. |
+| `VICTORY_STALE_TEXTURES`'s new rule, `VICTORY_ALIAS_AFTER_UPLOAD` | `i55-held` | held. +0.84 ± 0.47 and +0.50 ± 0.51 ms together: a cost is not ruled out, and there is no figure for each. |
+| `VICTORY_PORT_LATE`; the builder's calls left out (`VICTORY_BVH_SKIP_OFF`) | held | never run; the black shorts of run 284. |
+| The fork's pull requests 47, 73, 74 | open | not measured here as they now are: 47 is `VICTORY_EARLY_DEPTH` alone, 73 a new version (the one measured cost ~1 ms), 74 belongs to issue #67. |
+
+Runs 444 and 445 (town, `VICTORY_AB=10` with `VICTORY_LAND_ASIDE` and `VICTORY_REFUSED_KEEP`,
+the build that landed): both mechanisms act (refused askings -282 and -302 a frame), no
+crash, no lost device. Their frames say nothing: other work on the machine (load average
+32) spread the phases by 10 to 18 ms.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):
@@ -2175,6 +2334,17 @@ In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Py
   switches (the frame follows the scene's draws, which change from phase to phase): each
   switch's milliseconds with their standard error, and the pairs of neighbouring phases
   that differ by one switch.
+- `phase-lines.py <log> [from]`: the same run's report lines by phase (askings and refusals,
+  the guards' waits and protection changes, the submitting thread's stages and work, the
+  locks' waits, guard faults, texture refreshes): each figure's median by what was on, and
+  fitted on the draws and the switches as `ab-fit.py` fits the frame.
+- `cpu-ticks.py` (as `SIDE=cpu-ticks.py` of a batch line) and `cpu-phases.py <log> <its side
+  file> [from]`: the processor time of the title's process and of its threads by name, read
+  from `/proc` every half second beside the run, then by `VICTORY_AB` phase in ms a frame and
+  fitted the same way. The whole process is known to about ±3 ms of 270 a frame in a run of
+  600 s, a thread group such as `victory-submit` to ±0.15 ms.
+- `pop-phases.py <log>`: the pop watch's running counts turned into counts per stretch of a
+  phase, and the share of frames with blips fitted on the switches.
 - `thin-ab.py <log> [from]`: the microseconds a translated list call takes, by what
   `VICTORY_AB` had on (or over the whole run).
 - `pin-turns.sh <log>` (as `SIDE=pin-turns.sh` of a batch line with
