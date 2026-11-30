@@ -2758,6 +2758,13 @@ impl Deferred {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Where in `copies` the list's first copy at its place ([`place`]) lies:
+    /// [`HostList::forward_fill`] looks no further back, and not at all in
+    /// the lists that have none (trustno1-coder/VIctory-NVIDIA 17f47a35:
+    /// walking back through the steps for each of 5,000 to 8,000 fills a
+    /// frame took 20 % of one translating thread). Refreshes put among the
+    /// steps later ([`HostList::take_coming`]) only move the copy further.
+    placed_first: Option<usize>,
     /// Pre-summarized metadata populated on `HostList::close` (on worker threads)
     /// so `victory-submit` avoids rescanning `copies` across `joinable`,
     /// `declared_writes`, `ask_once`, and `stale_under_flights`.
@@ -2836,6 +2843,7 @@ impl Deferred {
         self.upload_bytes = 0;
         self.uploads.clear();
         self.copies.clear();
+        self.placed_first = None;
         self.summary.ready = false;
         self.summary.has_copy_or_run = false;
         self.summary.has_non_refresh = false;
@@ -7924,7 +7932,12 @@ impl HostList {
             return src;
         }
         let deferred = self.deferred();
-        let seen = deferred.copies.iter().rev().map(|step| match step {
+        // (Ahead of the first copy at its place there is none to find.)
+        let Some(first) = deferred.placed_first else {
+            return src;
+        };
+        let steps = &deferred.copies[first.min(deferred.copies.len())..];
+        let seen = steps.iter().rev().map(|step| match step {
             Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.from_upload() },
             &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
             &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
