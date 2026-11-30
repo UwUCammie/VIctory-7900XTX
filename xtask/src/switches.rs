@@ -8,6 +8,23 @@
 
 use std::collections::BTreeSet;
 
+/// This fork's lab notebook: it keeps what each issue measured and left out
+/// (switches held on side branches, other trees' and pull requests' names),
+/// so it names many switches no source here reads, by design.
+const NOTEBOOK: &str = "docs/linux-wine.md";
+
+/// Whether a script of the repository (`.sh`, `.ps1`, `.py`) names `name`
+/// as a whole word: the launch scripts read some switches themselves
+/// (`VICTORY_SCREEN` in `scripts/play.sh`).
+fn in_scripts(name: &str, scripts: &[String]) -> bool {
+    scripts.iter().any(|text| {
+        text.match_indices(name).any(|(at, _)| {
+            let next = text.as_bytes().get(at + name.len());
+            !next.is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        })
+    })
+}
+
 /// The `VICTORY_*` names in `text`, without trailing underscores (a prefix
 /// such as `VICTORY_` alone or `VICTORY_...` is not a name).
 fn names(text: &str) -> BTreeSet<String> {
@@ -48,7 +65,7 @@ fn documented_switches_are_read() {
     let read = |path: &String| std::fs::read_to_string(root.join(path)).ok();
     let mut documented = BTreeSet::new();
     let mut doc_of = Vec::new();
-    for path in files.iter().filter(|p| p.ends_with(".md")) {
+    for path in files.iter().filter(|p| p.ends_with(".md") && p.as_str() != NOTEBOOK) {
         for name in names(&read(path).unwrap_or_default()) {
             doc_of.push((name.clone(), path.clone()));
             documented.insert(name);
@@ -63,7 +80,15 @@ fn documented_switches_are_read() {
         !documented.is_empty(),
         "no VICTORY_* names found in the Markdown files"
     );
-    let dead = unread(&documented, &sources);
+    let scripts: Vec<String> = files
+        .iter()
+        .filter(|p| p.ends_with(".sh") || p.ends_with(".ps1") || p.ends_with(".py"))
+        .filter_map(read)
+        .collect();
+    let dead: Vec<&str> = unread(&documented, &sources)
+        .into_iter()
+        .filter(|name| !in_scripts(name, &scripts))
+        .collect();
     let report: Vec<String> = dead
         .iter()
         .map(|name| {
