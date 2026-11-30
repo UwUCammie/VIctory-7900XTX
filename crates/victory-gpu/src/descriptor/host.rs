@@ -3211,6 +3211,10 @@ impl HostHeap {
                         let hi = if w == last_w { (((end - 1) as usize) & 63) + 1 } else { 64 };
                         let width = hi - lo;
                         let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+                        if (self.twins[w].load(std::sync::atomic::Ordering::Relaxed) & mask) == 0 {
+                            w += 1;
+                            continue;
+                        }
                         let mut bits = self.twins[w].fetch_and(!mask, std::sync::atomic::Ordering::Relaxed) & mask;
                         while bits != 0 {
                             let b0 = bits.trailing_zeros();

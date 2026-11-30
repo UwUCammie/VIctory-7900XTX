@@ -102,6 +102,8 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// A list's batch of dynamic-slot resources, queued in O(1) without per-element moves.
+    Resources(Vec<ID3D12Resource>),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -690,6 +692,23 @@ pub(crate) fn retire_resources(objects: impl ExactSizeIterator<Item = ID3D12Reso
     RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
     let mut r = retired();
     r.extend(objects.map(|object| (started, Retired::Resource(object))));
+}
+
+/// [`retire_resource`] for an owned vector of resources in O(1).
+pub(crate) fn retire_resource_vec(objects: Vec<ID3D12Resource>) {
+    let n = objects.len() as u64;
+    if n == 0 {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    retired().push_back((started, Retired::Resources(objects)));
 }
 
 /// How many submissions later than it could (the last one that may use it

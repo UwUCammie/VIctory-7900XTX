@@ -662,7 +662,7 @@ impl Drop for State {
             crate::descriptor::null_dynamic_many(&self.dynamic);
         }
         if !self.tables_gone && !self.kept_dynamic.is_empty() {
-            crate::host::retire_resources(self.kept_dynamic.drain(..));
+            crate::host::retire_resource_vec(std::mem::take(&mut self.kept_dynamic));
         }
         crate::descriptor::release_dynamic_many(&self.dynamic);
     }
@@ -690,7 +690,7 @@ impl State {
         // the nulled slots to `DynamicSlots`.
         crate::descriptor::null_dynamic_many(&self.dynamic);
         if !self.kept_dynamic.is_empty() {
-            crate::host::retire_resources(self.kept_dynamic.drain(..));
+            crate::host::retire_resource_vec(std::mem::take(&mut self.kept_dynamic));
         }
         // (One hold of each heap's lock for the list's runs, not one for
         // every table made: the frame asks for 12,500 of them. leotux 26c0cbf.)
