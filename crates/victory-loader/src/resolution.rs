@@ -301,6 +301,34 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+/// A debug assertion left in the title (+0x4dcbc9d, `int3`) between a
+/// `jmp` back and a `jmp` to the function's common exit: on PC it fired in
+/// play (RX 7600, Windows 10: 0x80000003 at image+0x4dcbc9d, every time) and
+/// ended the run. Made a `nop`, it falls through to that exit. Never seen
+/// here; from eikkapine/victory-amd ecd57c1d, preventive.
+/// `VICTORY_ASSERT_NOP=0`: left as it is.
+pub const ASSERT_EXIT: Site = Site {
+    at: 0x4dcbc97,
+    what: "debug assertion (int3) before the common exit",
+    bytes: &[0x8b, 0x44, 0x24, 0x2c, 0xeb, 0xe3, 0xcc, 0xeb, 0xea], // mov eax,[rsp+2Ch] ; jmp ; int3 ; jmp exit
+};
+
+/// Patches applied on every run (not switches): known title asserts.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_always(base: usize, size: usize) {
+    if std::env::var_os("VICTORY_ASSERT_NOP").is_some_and(|v| v == "0") {
+        return;
+    }
+    let mut code = ASSERT_EXIT.bytes.to_vec();
+    code[6] = 0x90;
+    // SAFETY: the caller's promise.
+    let done = unsafe { write(base, size, &ASSERT_EXIT, &code) };
+    tracing::info!(site = "0x4dcbc9d", ?done, "title assertion made a nop (VICTORY_ASSERT_NOP)");
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
