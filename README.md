@@ -194,6 +194,13 @@ title's modes, as without a profile) that size is put out instead and the
 preset's share of it rendered: `VICTORY_OUTPUT=1920x1080` with `quality`
 renders 1280×720. `VICTORY_FSR_VERSION=<version>` asks the library for
 another upscaler than 4.1.2 (`4.1.1`, `3.1.5`: what it or the driver offers).
+On Linux the FSR 4 served is the one in `amdxcffx64.dll`: Proton Experimental's
+offers 4.1.1 (with its INT8 path for RDNA 3 cards). For 4.1.2, take the one in
+AMD's Windows driver (26.11.2: `7z e whql-amd-software-adrenalin-edition-26.11.2-win11-c.exe
+Packages/Drivers/Display/WT6A_INF/B026806/amdxcffx64.dll`) and put it at
+`~/.local/share/victory/amdxcffx64.dll` (or name it with `FSR4_LIBRARY`):
+`scripts/play-1080p.sh` copies it beside `victory.exe`, where Proton's
+`amdxc64.dll` looks first. No `DXIL_SPIRV_CONFIG` is needed with either.
 The log reports the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).

@@ -1793,6 +1793,31 @@ The lamp-post shadows' flicker (#43) and the character's shadow as a rectangle (
 gone in runs 340 and 341 alike, so not by these: most likely by pull request 45 (null raw
 twins, above), not isolated by a run with `VICTORY_TWIN_EXACT=0`.
 
+### FSR 4.1.2 from AMD's driver, and no RDNA 3 workaround (runs 344, 345, 2026-11-30)
+
+The FSR 4 a title gets under Proton is the one in `amdxcffx64.dll`, which Proton's
+`amdxc64.dll` loads by name. The prefix's is Proton Experimental's of 2026-06-24 (2.3.0.2913,
+the same one Cyberpunk 2077's prefix has here): "4.1.1 *, 3.1.5, 2.3.4", 4.1.1 with an INT8
+path for RDNA 3 cards (Valve's update of June 2026), hence `VICTORY_FSR_VERSION=4.1.1` so far.
+`DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` (vkd3d-proton's stand-in for the FP8 matrix
+instructions this generation lacks) was set since run 79.
+
+- Run 344, the branch (dbbea286), 4.1.1, the workaround left out: the town as in the
+  section above, 26.4 ms a frame, +0.13 ± 0.68 ms against run 341 at the same draws (the
+  workaround on, without 48-52); the kept frames as run 342's.
+- Run 345, the same with AMD's 26.11.2 driver's `amdxcffx64.dll` (2.4.0.4541, taken from
+  `Packages/Drivers/Display/WT6A_INF/B026806/` of the installer from drivers.amd.com) beside
+  `victory.exe` (the application's folder comes before `system32`), the workaround left out,
+  no `VICTORY_FSR_VERSION`: the log has `provider="4.1.2 *"`, 27.0 ms a frame at 7,136
+  draws, -0.03 ± 0.67 ms against run 342 at the same draws. The user found the picture
+  better than with 4.1.1.
+
+No card hang. `scripts/play-1080p.sh` now leaves the workaround out and, when
+`~/.local/share/victory/amdxcffx64.dll` (or `FSR4_LIBRARY`) exists, copies it beside
+`victory.exe` and asks for 4.1.2; without it, Proton's 4.1.1. The measurement line
+`line-290.txt` keeps 4.1.1 with the workaround, so runs stay comparable with the ones
+before.
+
 ## Tools
 
 In `~/Games/victory-logs/tools/`, outside the repository (its policy takes no Python files):

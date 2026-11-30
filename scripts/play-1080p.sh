@@ -55,7 +55,9 @@
 #   FSR 4 `native`                    when AMD's signed amd_fidelityfx_upscaler_dx12.dll is found
 #                                     (FIDELITYFX_DIR, default: Forza Horizon 6's Steam folder):
 #                                     the title's picture made at 1920x1080 and run through PC FSR
-#                                     4.1.1 as anti-aliasing, in place of the title's own upscale
+#                                     4.1.2 (FSR4_LIBRARY, default ~/.local/share/victory/
+#                                     amdxcffx64.dll, from AMD's driver: docs/linux-wine.md;
+#                                     without it Proton's 4.1.1) as anti-aliasing, in place of the title's own upscale
 #                                     from 1280x720. Sharp where the title's is soft, for 0 to 2 ms
 #                                     a frame here (runs 137 to 145): the card has room to spare,
 #                                     the submitting thread sets the pace. FIDELITYFX_DIR=none
@@ -87,11 +89,23 @@ done
 
 fsr=()
 fx="${FIDELITYFX_DIR:-$HOME/.steam/steam/steamapps/common/ForzaHorizon6}"
+# FSR 4.1.2: AMD's amdxcffx64.dll of a recent driver (26.11.2: 2.4.0.4541), put beside
+# victory.exe, where Proton's amdxc64.dll looks first; without it the prefix's own (Proton
+# Experimental's, 4.1.1 with its INT8 path for RDNA 3) and VICTORY_FSR_VERSION=4.1.1.
+lib="${FSR4_LIBRARY:-$HOME/.local/share/victory/amdxcffx64.dll}"
 if [[ "$fx" != none && -f "$fx/amd_fidelityfx_upscaler_dx12.dll" ]]; then
     p="$(realpath -m "$fx")"
-    fsr=(VICTORY_FIDELITYFX_DIR="Z:${p//\//\\}" VICTORY_FSR_VERSION=4.1.1 VICTORY_FSR_4K=native
-         DXIL_SPIRV_CONFIG=wmma_rdna3_workaround)
-    echo "FSR 4 native from $fx (FIDELITYFX_DIR=none: the title's upscaler)"
+    fsr=(VICTORY_FIDELITYFX_DIR="Z:${p//\//\\}" VICTORY_FSR_4K=native)
+    if [[ -f "$lib" ]]; then
+        for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do
+            [[ -f "$dir/victory.exe" ]] && ! cmp -s "$lib" "$dir/amdxcffx64.dll" && cp "$lib" "$dir/amdxcffx64.dll" || true
+        done
+        echo "FSR 4.1.2 native from $fx and $lib (FIDELITYFX_DIR=none: the title's upscaler)"
+    else
+        for dir in "$here"/../target/x86_64-pc-windows-msvc/*/; do rm -f "$dir/amdxcffx64.dll" || true; done
+        fsr+=(VICTORY_FSR_VERSION=4.1.1)
+        echo "FSR 4.1.1 native from $fx, Proton's (no $lib; FIDELITYFX_DIR=none: the title's upscaler)"
+    fi
 fi
 
 exec "$here/play.sh" --start "${options[@]}" "$exe" \
