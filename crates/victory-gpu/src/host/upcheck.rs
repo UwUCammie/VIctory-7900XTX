@@ -1288,4 +1288,111 @@ mod tests {
             }
         }
     }
+
+    /// `VICTORY_CARD_BATCH`: submissions whose shaders write several ranges
+    /// of one copy that lie apart, the title writing in two places apart
+    /// before each. The compare looks at a submission's ranges in one list
+    /// of jobs, and the runs sent up are hashed again in one (with `=0` in
+    /// a pass each: the passes' counters say which); either way what the
+    /// shaders wrote comes back and the title's bytes are on the card. Then
+    /// three submissions in the air at once, each with ranges of its own:
+    /// their jobs stand behind one another, and each one's writes come back.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn ranges_apart_of_one_copy_are_compared_in_one_list() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title(0xBA7C, false);
+        // The shaders' places, in pieces 3, 9 and 20; the title's, in 5 and 30.
+        const WRITTEN: [usize; 3] = [(3 << 16) + 512, (9 << 16) + 128, (20 << 16) + 4096];
+        const TITLES: [usize; 2] = [(5 << 16) + 9000, (30 << 16) + 72];
+        const ROUNDS: u8 = 8;
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        let mut lists = vec![all];
+        // Hash passes, compare passes; of them over lists of jobs; jobs;
+        // lists not made.
+        let passes = || [0, 2, 3, 4, 5, 6].map(|i| super::super::CARD_PASSES[i].load(Ordering::Relaxed));
+        let before = passes();
+        for round in 0..ROUNDS {
+            for at in TITLES {
+                title[at] = round + 1;
+            }
+            let list = host.new_list().unwrap();
+            shadow.refresh(&list, start as u64, LEN as u64);
+            for (i, at) in WRITTEN.into_iter().enumerate() {
+                shadow.gpu_writes(&list, (start + at) as u64, 64);
+                write(host, &list, &shadow, at, &[0x10 * (i as u8 + 1) + round; 64]);
+            }
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            for (i, at) in WRITTEN.into_iter().enumerate() {
+                assert_eq!(title[at..at + 64], [0x10 * (i as u8 + 1) + round; 64], "round {round}: what the shaders wrote at {at:#x}");
+            }
+            let holds = card(host, &shadow);
+            assert_eq!(TITLES.map(|at| holds[at]), [round + 1; 2], "round {round}: the title's bytes on the card");
+            lists.push(list);
+        }
+        assert_eq!(look(host), Some(0));
+        let after = passes();
+        let [hash, compare, hash_lists, compare_lists, jobs, no_room]: [u64; 6] = std::array::from_fn(|i| after[i] - before[i]);
+        let batching = super::super::card_batch();
+        eprintln!(
+            "VICTORY_CARD_BATCH {}: {hash} hash passes, {compare} compare passes; of them {hash_lists} and {compare_lists} over lists \
+             of jobs, {jobs} jobs, {no_room} lists not made",
+            if batching { "on" } else { "off" }
+        );
+        let rounds = u64::from(ROUNDS);
+        if batching {
+            assert_eq!((compare, compare_lists, no_room), (rounds, rounds, 0), "a round's three ranges in one list");
+            assert!(hash_lists > 0 && jobs >= 3 * rounds + 2 * hash_lists, "the runs sent up are hashed again in one list");
+        } else {
+            assert_eq!((compare, hash_lists, compare_lists, jobs, no_room), (3 * rounds, 0, 0, 0, 0), "a pass each");
+        }
+        // Three submissions in the air, the card busy before them: each
+        // has two ranges of its own, in pieces no other writes. (First a
+        // submission that declares them all and writes none, so that the
+        // results they are given say "the same" until their own compares
+        // have run: a compare that looked at another's jobs would leave
+        // them so, and the writes would not come back.)
+        let own = |flight: usize| [(40 + 4 * flight) << 16, ((42 + 4 * flight) << 16) + 256];
+        let quiet = host.new_list().unwrap();
+        for at in (0..3).flat_map(own) {
+            shadow.gpu_writes(&quiet, (start + at) as u64, 64);
+        }
+        quiet.close();
+        host.execute_own(&quiet);
+        settle_now(WHY_SYNC);
+        lists.push(quiet);
+        let slow = Slow::new(host);
+        let busy = host.new_list().unwrap();
+        slow.record(&busy, 40);
+        busy.close();
+        host.execute_own(&busy);
+        lists.push(busy);
+        for flight in 0..3 {
+            let list = host.new_list().unwrap();
+            for at in own(flight) {
+                shadow.gpu_writes(&list, (start + at) as u64, 64);
+                write(host, &list, &shadow, at, &[0xA0 + flight as u8; 64]);
+            }
+            list.close();
+            host.execute_own(&list);
+            lists.push(list);
+        }
+        settle_now(WHY_SYNC);
+        for flight in 0..3 {
+            for at in own(flight) {
+                assert_eq!(title[at..at + 64], [0xA0 + flight as u8; 64], "flight {flight}: what its shaders wrote at {at:#x}");
+            }
+        }
+        assert_eq!(look(host), Some(0));
+        assert_eq!(passes()[5], after[5], "no list went without room");
+        assert_eq!(host.log_messages(), None);
+    }
 }

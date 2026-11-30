@@ -982,6 +982,46 @@ void main() {
             }
         }
 
+        /// Mapped upload memory, as the host's own lists read theirs from.
+        fn upload_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(4),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain upload buffer creation and persistent CPU mapping.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+                let buffer = buffer.unwrap();
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                let gpu = buffer.GetGPUVirtualAddress();
+                (buffer, data.cast(), gpu)
+            }
+        }
+
         /// Device-local `DEFAULT`-heap UAV scratch buffer.
         fn default_uav(&self, size: u64) -> ID3D12Resource {
             let heap = D3D12_HEAP_PROPERTIES {
@@ -1170,6 +1210,187 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// The compare over a list of jobs ([`crate::host::CARD_COMPARE_BATCH`],
+    /// `VICTORY_CARD_BATCH`) leaves what a pass for each span leaves
+    /// ([`crate::host::CARD_COMPARE`]), both recorded as the host records
+    /// them: the same hashes stored and the same dwords in `differs`, told
+    /// 0, 1 and 2, for a copy that starts inside its piece 0, spans out of
+    /// order whose results lie apart, and lists that do not start the
+    /// jobs' memory. With two spans that hold the same piece: the same
+    /// again told 0 or 1; told 2 either of them may be the one that flags
+    /// the piece, in one list as with a pass each, and one of them does.
+    /// (After readmet3xt-lab/foxhound 03cd7475's test.)
+    fn card_compare_batch_matches(warp: &mut WarpHarness) {
+        use crate::host::{CARD_COMPARE, CARD_COMPARE_BATCH, CardBatch, CardPass, card_pass, piece_hash};
+        use crate::shadow::CardSpan;
+        const PIECE: usize = 64 << 10;
+        const PIECES: usize = 6;
+        const SKEW: usize = 4096;
+        // The copy: the bytes of five pieces from 4 KiB into its piece 0
+        // on, so six pieces, the last of 4 KiB.
+        const SIZE: usize = PIECE * (PIECES - 1);
+        const SLOTS: usize = 12;
+        const UNTOLD: u32 = 0xDEAD_BEEF;
+        const JOBS: u64 = 4096;
+        let single = compile_cs(&warp.device, CARD_COMPARE).expect("the card compare must compile");
+        let batch = compile_cs(&warp.device, CARD_COMPARE_BATCH).expect("the batched card compare must compile");
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(SIZE as u64);
+        // Of the passes and of the lists: the hashes, the results.
+        let hashes = [0, 1].map(|_| warp.shared_buffer(16 * PIECES as u64));
+        let differs = [0, 1].map(|_| warp.shared_buffer(4 * SLOTS as u64));
+        let (jobs, jobs_ptr, _) = warp.upload_buffer(JOBS);
+        let mut batched = CardBatch::of(batch.root.clone(), batch.pso.clone(), (jobs, jobs_ptr as usize, JOBS));
+        let mut content: Vec<u8> = (0..SIZE).map(|i| ((i * 53) ^ (i >> 7) ^ 0xA5) as u8).collect();
+        // SAFETY: the mappings hold these bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, SIZE);
+            for (_, hashes, _) in &hashes {
+                std::ptr::write_bytes(*hashes, 0, 16 * PIECES);
+            }
+        }
+        // One round: the spans, each with the first dword of its results,
+        // in a pass each and as one list of jobs; what the two left in
+        // `differs` and in the hashes.
+        let mut run = |warp: &mut WarpHarness, spans: &[(CardSpan, u32)], mode: u32| -> ([Vec<u32>; 2], [Vec<u8>; 2]) {
+            let pass = CardPass {
+                now: now_gpu,
+                hashes: hashes[1].2,
+                skew: SKEW as u32,
+                size: SIZE as u32,
+                mode,
+            };
+            let list = batched.jobs(pass, spans.iter().map(|(span, _)| u64::from(span.pieces)).sum()).expect("room for the jobs");
+            // SAFETY: our open list, live buffers, each compare's own root
+            // signature; the mappings hold what is read and written, and
+            // the jobs' memory the jobs, which no list in the air reads.
+            unsafe {
+                for (_, differs, _) in &differs {
+                    for slot in 0..SLOTS {
+                        differs.cast::<u32>().add(slot).write_volatile(UNTOLD);
+                    }
+                }
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes[0].2);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs[0].2);
+                for (span, at) in spans {
+                    card_pass(&warp.list, span, SIZE as u32, *at, mode);
+                }
+                list.write(spans.iter().map(|(span, at)| (span, *at)));
+                assert_eq!(batched.record(&warp.list, differs[1].2, &[list]), 1, "a list is one dispatch");
+            }
+            warp.submit_and_wait();
+            // SAFETY (both): inside the mappings, which the card has written.
+            let dword = |i: usize, slot: usize| unsafe { differs[i].1.cast::<u32>().add(slot).read_volatile() };
+            let byte = |i: usize, at: usize| unsafe { hashes[i].1.add(at).read_volatile() };
+            let told = [0, 1].map(|i| (0..SLOTS).map(|slot| dword(i, slot)).collect());
+            let stored = [0, 1].map(|i| (0..16 * PIECES).map(|at| byte(i, at)).collect());
+            (told, stored)
+        };
+        let span = |first: u32, pieces: u32| CardSpan {
+            from: 0,
+            to: 1,
+            first,
+            pieces,
+            skew: SKEW as u32,
+        };
+        // Pieces 0, 2, 4, 5 and 1, their results in dwords 2, 0, 5, 6, 3.
+        let apart = [(span(0, 1), 2), (span(2, 1), 0), (span(4, 2), 5), (span(1, 1), 3)];
+        // Piece 2 under two spans: pieces 1 and 2 in dwords 0 and 1, pieces
+        // 2 and 3 in dwords 4 and 5; and piece 5 in dword 8.
+        let shared = [(span(1, 2), 0), (span(2, 2), 4), (span(5, 1), 8)];
+        let written = |told: &[u32]| -> Vec<usize> { (0..SLOTS).filter(|&slot| told[slot] != UNTOLD).collect() };
+        let flagged = |told: &[u32]| -> Vec<usize> { written(told).into_iter().filter(|&slot| told[slot] & 1 != 0).collect() };
+        let bytes_of = |piece: usize| (piece * PIECE).saturating_sub(SKEW)..((piece + 1) * PIECE - SKEW).min(SIZE);
+        // A byte of the copy becomes another.
+        let change = |content: &mut [u8], at: usize| {
+            content[at] ^= 0x40;
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(content[at]) };
+        };
+
+        // Told 0: the hashes are stored, also where two jobs store one
+        // piece's, and nothing is told.
+        for spans in [&shared[..], &apart[..]] {
+            let (told, stored) = run(&mut *warp, spans, 0);
+            assert_eq!(stored[0], stored[1], "told 0: the hashes");
+            assert!(written(&told[0]).is_empty() && written(&told[1]).is_empty(), "told 0: nothing is told");
+        }
+        // Told 1 with nothing changed: no flag, the hashes as they were, and
+        // above each flag the hash of the piece's bytes (`host::torn`).
+        let (told, hashed) = run(&mut *warp, &apart, 1);
+        assert!(hashed[1].chunks(16).all(|hash| hash != [0; 16]), "every piece was hashed");
+        assert_eq!((&told[0], &hashed[0]), (&told[1], &hashed[1]), "told 1");
+        assert_eq!(written(&told[1]), [0, 2, 3, 5, 6]);
+        assert!(flagged(&told[1]).is_empty());
+        for (slot, piece) in [(2, 0), (0, 2), (5, 4), (6, 5), (3, 1)] {
+            assert_eq!(told[1][slot] >> 1, piece_hash(&content[bytes_of(piece)]), "the hash of piece {piece}");
+        }
+        // A byte of piece 2 and one of piece 5 change. Told 1 both pieces
+        // are flagged and the hashes stay: flagged again, piece 2 under
+        // both spans that hold it.
+        change(&mut content, bytes_of(2).start + 77);
+        change(&mut content, SIZE - 17);
+        let (told, stored) = run(&mut *warp, &apart, 1);
+        assert_eq!((&told[0], &stored[0]), (&told[1], &hashed[1]), "told 1, two pieces changed");
+        assert_eq!((flagged(&told[1]), &stored[1]), (vec![0, 6], &hashed[1]));
+        assert_eq!(told[1][0] >> 1, piece_hash(&content[bytes_of(2)]));
+        let (told, stored) = run(&mut *warp, &shared, 1);
+        assert_eq!((&told[0], &stored[0]), (&told[1], &hashed[1]), "told 1, a piece under two spans");
+        assert_eq!((flagged(&told[1]), &stored[1]), (vec![1, 4, 8], &hashed[1]));
+        // Told 2 they are flagged once: the hashes are the new ones.
+        let (told, stored) = run(&mut *warp, &apart, 2);
+        assert_eq!((&told[0], &stored[0]), (&told[1], &stored[1]), "told 2");
+        assert_eq!(flagged(&told[1]), [0, 6]);
+        assert_ne!(stored[1], hashed[1]);
+        let (told, again) = run(&mut *warp, &apart, 2);
+        assert_eq!((&told[0], &again[0]), (&told[1], &stored[1]), "told 2 again");
+        assert!(flagged(&told[1]).is_empty() && again[1] == stored[1]);
+        // Both change back, piece 2 under two spans, told 2: each of them
+        // stores the hash, so the other may find it stored. One of them
+        // flags the piece, the rest is the same, and the hashes are those
+        // from before.
+        change(&mut content, bytes_of(2).start + 77);
+        change(&mut content, SIZE - 17);
+        let (told, stored) = run(&mut *warp, &shared, 2);
+        assert_eq!((&stored[0], &stored[1]), (&hashed[0], &hashed[1]), "told 2, a piece under two spans: the hashes");
+        let but_its_flags = |told: &[u32]| -> Vec<u32> {
+            let hash_alone = |slot: usize| if slot == 1 || slot == 4 { told[slot] >> 1 } else { told[slot] };
+            (0..SLOTS).map(hash_alone).collect()
+        };
+        assert_eq!(but_its_flags(&told[0]), but_its_flags(&told[1]), "told 2, a piece under two spans");
+        for (told, way) in told.iter().zip(["a pass each", "one list"]) {
+            assert!((told[1] | told[4]) & 1 != 0, "{way}: piece 2 is flagged under one of its spans");
+            assert_eq!(told[1] >> 1, told[4] >> 1, "{way}: one hash of piece 2");
+            let others: Vec<usize> = flagged(told).into_iter().filter(|slot| ![1, 4].contains(slot)).collect();
+            assert_eq!(others, [8], "{way}: of the others, piece 5 alone is flagged");
+        }
+        let (told, _) = run(&mut *warp, &shared, 2);
+        assert!(told[0] == told[1] && flagged(&told[1]).is_empty(), "told 2 again: nothing changed");
+    }
+
+    /// [`card_compare_batch_matches`] on the software adapter.
+    #[test]
+    fn warp_card_compare_batch_matches_single_pass() {
+        let Some(mut warp) = WarpHarness::new() else {
+            eprintln!("no software adapter: skipped");
+            return;
+        };
+        card_compare_batch_matches(&mut warp);
+    }
+
+    /// [`card_compare_batch_matches`] on the card (the first adapter, where
+    /// it is not the software one): the shaders as its driver takes them.
+    #[test]
+    fn card_compare_batch_matches_single_pass() {
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            eprintln!("no card: skipped");
+            return;
+        };
+        card_compare_batch_matches(&mut gpu);
     }
 
     /// What the passes over copies in the card's memory cost on the card

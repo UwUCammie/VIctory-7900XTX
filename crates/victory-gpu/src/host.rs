@@ -2362,6 +2362,10 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// The compare that reads its pieces from a list of jobs
+    /// (`VICTORY_CARD_BATCH`, [`card_batch`]); `None` if it could not be
+    /// made: every span then has a pass of its own, as before.
+    batch: Option<CardBatch>,
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2379,6 +2383,158 @@ struct CardWork {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+/// What [`CARD_COMPARE_BATCH`] runs with (`VICTORY_CARD_BATCH`): its
+/// pipeline and the memory its lists of jobs are in.
+pub(crate) struct CardBatch {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// The jobs, eight bytes each ([`card_jobs`]): upload memory, mapped
+    /// (buffer, mapping, bytes). The card reads a job when the list that
+    /// names it runs, long after it was written, so a job stays as written
+    /// while a plan is out.
+    jobs: (ID3D12Resource, usize, u64),
+    /// The jobs of `jobs` given to lists since no plan was out: the next
+    /// list's come behind them, and the first place is taken again only
+    /// when no plan is out (`Host::card_done`).
+    taken: u32,
+}
+
+impl CardBatch {
+    /// For tests: a batched compare made elsewhere, and the memory for
+    /// its jobs (buffer, mapping, bytes).
+    #[cfg(test)]
+    pub(crate) fn of(root: ID3D12RootSignature, pso: ID3D12PipelineState, jobs: (ID3D12Resource, usize, u64)) -> CardBatch {
+        CardBatch {
+            root,
+            pso,
+            jobs,
+            taken: 0,
+        }
+    }
+
+    /// Room for a list of `count` jobs that `pass` runs, behind those
+    /// given before; `None` if the memory has none left for them (the
+    /// spans then have a pass each).
+    pub(crate) fn jobs(&mut self, pass: CardPass, count: u64) -> Option<CardJobs> {
+        let first = self.taken;
+        self.taken = card_jobs_fit(first, count, self.jobs.2)?;
+        Some(CardJobs {
+            pass,
+            memory: self.jobs.1,
+            first,
+            count: count as u32,
+        })
+    }
+
+    /// Records the lists of jobs: the batched compare's pipeline, the
+    /// jobs' memory and the results (`differs`, where they are on the
+    /// card) once, then each list's copy and its dispatch. How many
+    /// dispatches that made.
+    ///
+    /// # Safety
+    /// The list is open; the buffers the lists name are live and hold
+    /// their pieces, and `differs` their results; their jobs are written.
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList, differs: u64, lists: &[CardJobs]) -> u64 {
+        let mut dispatches = 0;
+        // SAFETY: the caller's; the pipeline's own root signature.
+        unsafe {
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRootShaderResourceView(2, self.jobs.0.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, differs);
+            let mut bound = None;
+            for jobs in lists {
+                let CardPass { now, hashes, skew, size, mode } = jobs.pass;
+                if bound != Some((now, hashes)) {
+                    list.SetComputeRootShaderResourceView(1, now);
+                    list.SetComputeRootUnorderedAccessView(3, hashes);
+                    bound = Some((now, hashes));
+                }
+                dispatches += card_batch_pass(list, skew, size, jobs.first, jobs.count, mode);
+            }
+        }
+        dispatches
+    }
+}
+
+/// What a pass over pieces of a copy in the card's memory runs with: the
+/// copy's buffer and the hashes of its pieces (where they are on the
+/// card), where the copy starts in its piece 0, the bytes of it that are
+/// hashed, and what the compare is told (`compare` in [`CARD_COMPARE`]).
+/// Spans with the same can go in one list of jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CardPass {
+    pub(crate) now: u64,
+    pub(crate) hashes: u64,
+    pub(crate) skew: u32,
+    pub(crate) size: u32,
+    pub(crate) mode: u32,
+}
+
+/// A list of jobs [`CardBatch::jobs`] gave room for, to be written
+/// ([`CardJobs::write`]) and recorded ([`CardBatch::record`]).
+pub(crate) struct CardJobs {
+    pass: CardPass,
+    /// The mapping of the jobs' memory.
+    memory: usize,
+    /// The first job, and how many there are.
+    first: u32,
+    count: u32,
+}
+
+impl CardJobs {
+    /// Writes the list: each span's jobs ([`card_jobs`]) behind those of
+    /// the span before, with the first dword of its results in `differs`
+    /// (which says nothing where the hashes are only stored). Never more
+    /// jobs than the list was given room for.
+    ///
+    /// # Safety
+    /// No list that may still run was given these jobs: they are written
+    /// once, before the list that names them goes to the card.
+    pub(crate) unsafe fn write<'a>(&self, spans: impl Iterator<Item = (&'a crate::shadow::CardSpan, u32)>) {
+        let (mut job, end) = (self.first, self.first + self.count);
+        for (span, at) in spans {
+            let fits = span.pieces <= end - job;
+            debug_assert!(fits, "a list of {} jobs for more pieces", self.count);
+            if !fits {
+                return;
+            }
+            // SAFETY: the mapping holds the jobs given; the caller's.
+            job = unsafe { card_jobs(self.memory, job, span, at) };
+        }
+    }
+}
+
+/// The ranges of a plan that the compare can look at in one dispatch, for
+/// [`card_batch`]: `passes` holds, range by range, what its pass runs with
+/// and its pieces (`None`: it has no pass). Those with the same go
+/// together, wherever they are in the plan, in the order of each group's
+/// first: the pass, its ranges' numbers, their pieces in all.
+fn card_groups(passes: impl Iterator<Item = Option<(CardPass, u32)>>) -> Vec<(CardPass, Vec<usize>, u64)> {
+    let mut groups: Vec<(CardPass, Vec<usize>, u64)> = Vec::new();
+    for (i, pass) in passes.enumerate() {
+        let Some((pass, pieces)) = pass else {
+            continue;
+        };
+        // (From the last: a copy's ranges follow one another.)
+        match groups.iter_mut().rev().find(|group| group.0 == pass) {
+            Some(group) => {
+                group.1.push(i);
+                group.2 += u64::from(pieces);
+            }
+            None => groups.push((pass, vec![i], u64::from(pieces))),
+        }
+    }
+    groups
+}
+
+/// Of memory of `bytes` for jobs, `taken` of them given already: how many
+/// are given once `count` more are, or `None` if those do not fit.
+fn card_jobs_fit(taken: u32, count: u64, bytes: u64) -> Option<u32> {
+    let end = u64::from(taken).checked_add(count)?;
+    (end <= bytes / CARD_JOB).then_some(end as u32)
+}
 
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, one group per 64 KiB piece (cut at multiples of
@@ -2487,7 +2643,7 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+pub(crate) unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
@@ -2499,6 +2655,255 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
             list.Dispatch(n, 1, 1);
         }
         done += n;
+    }
+}
+
+/// [`CARD_COMPARE`] for spans that do not follow one another
+/// (`VICTORY_CARD_BATCH`, [`card_batch`]): a group takes its piece, and the
+/// place of its result in `differs`, from a list of jobs ([`card_jobs`]),
+/// so that the spans of one copy go in one dispatch and not in a pass each.
+/// The hash, the flag and what is stored are [`CARD_COMPARE`]'s, bit for
+/// bit (`warp_card_compare_batch_matches_single_pass` in `crate::indirect`;
+/// the lines that hash are the same text, see `card_batch_tests`).
+///
+/// Two jobs of a dispatch may name the same piece (two ranges that hold
+/// parts of it). Told 0 or 1 both do the same; told 2 each stores the hash,
+/// so one of them may find it stored already and not flag the piece, as the
+/// second of two passes may: at least one does ([`flagged_pieces`]).
+///
+/// After readmet3xt-lab/foxhound 03cd7475 (VIctory-NVIDIA 330d1c27).
+pub(crate) const CARD_COMPARE_BATCH: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer List : register(b0) {
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint job_at;   // the first group's job in `jobs`, in bytes
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+};
+ByteAddressBuffer now : register(t0);
+// Two dwords per group: its piece, and its dword in `differs`, in bytes.
+ByteAddressBuffer jobs : register(t1);
+// 16 bytes per piece of the copy: the hash of its bytes when they were
+// last sent up (or hashed whole, the first time).
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 parts[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint2 job = jobs.Load2(job_at + id.x * 8u);
+    uint piece = job.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
+    uint at = lo + thread * 16u;
+    // Eight loads at once: one after the other, each waits for memory.
+    [loop]
+    for (; at + 7168u < hi; at += 8192u) {
+        uint4 v0 = now.Load4(at + 0u);
+        uint4 v1 = now.Load4(at + 1024u);
+        uint4 v2 = now.Load4(at + 2048u);
+        uint4 v3 = now.Load4(at + 3072u);
+        uint4 v4 = now.Load4(at + 4096u);
+        uint4 v5 = now.Load4(at + 5120u);
+        uint4 v6 = now.Load4(at + 6144u);
+        uint4 v7 = now.Load4(at + 7168u);
+        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    [loop]
+    for (; at < hi; at += 1024u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u) return;
+    h = parts[0];
+    [loop]
+    for (uint i = 1u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    if (compare != 0u) {
+        // The flag, and above it 31 bits of the hash (`torn`).
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        differs.Store(job.y, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
+        // With the copy-back on its own thread: the next compare of the
+        // piece finds what is written from here on.
+        if (compare == 2u) hashes.Store4(piece * 16u, h);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// The bytes of a job of [`CARD_COMPARE_BATCH`]: its piece, and its dword
+/// in the compare's results, in bytes.
+const CARD_JOB: u64 = 8;
+
+/// Whether the spans of one copy in the card's memory go to the card as a
+/// list of jobs and one dispatch ([`CARD_COMPARE_BATCH`]), and not in a
+/// pass each ([`card_pass`]): the runs of pieces hashed again after ranges
+/// were sent up, where a copy has several, and the declared ranges of one
+/// copy that the compare after the lists looks at. `VICTORY_CARD_BATCH=0`:
+/// a pass each, as before (on by default; A/B-able by that name).
+///
+/// These passes are ours, and a pass takes the time of one piece however
+/// few its pieces are ([`rehash_runs`]): in town a frame had 80 hash passes
+/// and 253 compare passes. The same pieces are hashed either way, and the
+/// same hashes and flags come of it.
+///
+/// Read once for a plan (`Host::card_before`): its lists go one way, also
+/// when the switch changes while the title runs.
+fn card_batch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_BATCH") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`card_batch`] may say yes in this run (not with
+/// `VICTORY_CARD_BATCH=0`, unless an A/B run turns it on and off): the
+/// batched compare is made only then.
+fn card_batch_may() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_CARD_BATCH").is_some() {
+        return true;
+    }
+    std::env::var_os("VICTORY_CARD_BATCH").is_none_or(|v| v != "0")
+}
+
+/// A span's jobs for [`CARD_COMPARE_BATCH`], one per piece, written into
+/// the mapping `jobs` from job `job` on: its pieces in order, their
+/// results from dword `at` of `differs` on, as [`card_pass`] puts them.
+/// The job behind them.
+///
+/// # Safety
+/// `jobs` is mapped memory that holds the jobs written, and no list that
+/// may still run was given them.
+unsafe fn card_jobs(jobs: usize, job: u32, span: &crate::shadow::CardSpan, at: u32) -> u32 {
+    for p in 0..span.pieces {
+        // SAFETY: the caller's.
+        unsafe { (jobs as *mut [u32; 2]).add((job + p) as usize).write([span.first + p, (at + p) * 4]) };
+    }
+    job + span.pieces
+}
+
+/// One pass of [`CARD_COMPARE_BATCH`] over `count` jobs from job `first`
+/// on (`mode` as the shader's `compare`; `skew` and `size` the copy's, as
+/// [`card_pass`] takes them): a group per job, in parts a dispatch can
+/// hold. How many dispatches that made.
+///
+/// # Safety
+/// The list is open with the batched compare's root signature, pipeline
+/// and buffers set; the jobs are written, and their pieces and results lie
+/// in the buffers.
+unsafe fn card_batch_pass(list: &ID3D12GraphicsCommandList, skew: u32, size: u32, first: u32, count: u32, mode: u32) -> u64 {
+    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    let (mut done, mut dispatches) = (0, 0);
+    while done < count {
+        let n = (count - done).min(MOST);
+        let constants = [skew, size, (first + done) * CARD_JOB as u32, mode];
+        // SAFETY: the caller's.
+        unsafe {
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.Dispatch(n, 1, 1);
+        }
+        done += n;
+        dispatches += 1;
+    }
+    dispatches
+}
+
+#[cfg(test)]
+mod card_batch_tests {
+    use super::{CARD_COMPARE, CARD_COMPARE_BATCH, CardPass, card_groups, card_jobs, card_jobs_fit};
+    use crate::shadow::CardSpan;
+
+    /// Ranges with the same pass go together wherever they are in the
+    /// plan, in the order of each group's first; another mode of the same
+    /// copy is another group, and a range with no pass is in none.
+    #[test]
+    fn ranges_of_one_copy_and_mode_go_together() {
+        let pass = |now, mode| CardPass {
+            now,
+            hashes: now + 1,
+            skew: 0,
+            size: 1 << 16,
+            mode,
+        };
+        let (a, b, looked) = (pass(0x1000, 2), pass(0x2000, 2), pass(0x1000, 1));
+        let ranges = [Some((a, 2)), Some((b, 1)), None, Some((a, 3)), Some((looked, 1)), Some((b, 4))];
+        assert_eq!(card_groups(ranges.into_iter()), [(a, vec![0, 3], 5), (b, vec![1, 5], 5), (looked, vec![4], 1)]);
+    }
+
+    /// Jobs are given one behind the other until the memory is full, and
+    /// then none: nothing is written over while lists may read it.
+    #[test]
+    fn jobs_are_given_until_the_memory_is_full() {
+        const BYTES: u64 = 2 << 20;
+        assert_eq!(card_jobs_fit(0, 5, BYTES), Some(5));
+        assert_eq!(card_jobs_fit(5, 0, BYTES), Some(5));
+        assert_eq!(card_jobs_fit(5, 262_139, BYTES), Some(262_144));
+        assert_eq!(card_jobs_fit(5, 262_140, BYTES), None);
+        assert_eq!(card_jobs_fit(262_144, 1, BYTES), None);
+        assert_eq!(card_jobs_fit(0, u64::MAX, BYTES), None);
+        assert_eq!(card_jobs_fit(7, u64::MAX, BYTES), None);
+    }
+
+    /// A span's jobs name its pieces in order and the dwords a pass of its
+    /// own would write ([`super::card_pass`]), behind the jobs before them.
+    #[test]
+    fn a_span_gives_a_job_for_each_of_its_pieces() {
+        let mut memory = [[9u32; 2]; 6];
+        let span = |first, pieces| CardSpan {
+            from: 0,
+            to: 1,
+            first,
+            pieces,
+            skew: 0,
+        };
+        // SAFETY: the array holds the six jobs written at most.
+        let next = unsafe { card_jobs(memory.as_mut_ptr() as usize, 1, &span(7, 3), 20) };
+        assert_eq!(next, 4);
+        // SAFETY: as above.
+        assert_eq!(unsafe { card_jobs(memory.as_mut_ptr() as usize, next, &span(2, 1), 5) }, 5);
+        assert_eq!(memory, [[9, 9], [7, 80], [8, 84], [9, 88], [2, 20], [9, 9]]);
+    }
+
+    /// [`CARD_COMPARE_BATCH`] is [`CARD_COMPARE`] but for where a group's
+    /// piece and its result's place come from: the lines that hash a piece
+    /// are the same text, and so are those that flag and store.
+    #[test]
+    fn the_batched_compare_hashes_as_the_compare_does() {
+        let cut = |source: &'static str| {
+            let hashing = source.find("    uint lo = piece * 65536u;").expect("where the hashing begins");
+            let telling = source.find("    if (compare != 0u) {").expect("where the result is told");
+            (&source[hashing..telling], source[telling..].replace("out_at + id.x * 4u", "job.y"))
+        };
+        let (hashing, telling) = cut(CARD_COMPARE);
+        assert!(hashing.contains("GroupMemoryBarrierWithGroupSync") && telling.contains("differs.Store(job.y,"));
+        assert_eq!(cut(CARD_COMPARE_BATCH), (hashing, telling));
     }
 }
 
@@ -2519,8 +2924,11 @@ fn rehash_runs() -> bool {
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, and compare passes after the lists; then, with [`card_batch`]:
+/// the hash passes and the compare passes of them that took a list of
+/// jobs, the jobs in those lists, and the lists not made for want of room
+/// for their jobs (their spans had a pass each).
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
@@ -5062,18 +5470,66 @@ impl Host {
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
+            // Not made where nothing can ask for it (`VICTORY_CARD_BATCH=0`).
+            let batch = if card_batch_may() { self.make_card_batch() } else { None };
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
+                batch,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
                 out: 0,
             })
         }
+    }
+
+    /// The batched compare ([`CARD_COMPARE_BATCH`], `VICTORY_CARD_BATCH`)
+    /// and the memory of its jobs. `None`, said once, if one of them cannot
+    /// be made: copies go to the card's memory all the same, and every span
+    /// has a pass of its own, as before.
+    fn make_card_batch(&self) -> Option<CardBatch> {
+        // Two megabytes of jobs: 262,144, a job for every dword the results
+        // hold.
+        const JOBS: u64 = 2 << 20;
+        let made = (|| -> windows::core::Result<CardBatch> {
+            let bytes = crate::dxc::compile(CARD_COMPARE_BATCH, "main", "cs_5_1")?;
+            // SAFETY: the shader contains its root signature and its bytes
+            // live through pipeline creation.
+            let (root, pso) = unsafe {
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                (root, pso)
+            };
+            #[cfg(feature = "diagnostics")]
+            name(&pso, || crate::replay::play::COMPARE_BATCH.into());
+            let (jobs, data) = self.upload_buffer(JOBS).ok_or_else(windows::core::Error::empty)?;
+            name(&jobs, || "card compare jobs".into());
+            Ok(CardBatch {
+                root,
+                pso,
+                jobs: (jobs, data as usize, JOBS),
+                taken: 0,
+            })
+        })();
+        made.inspect_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "the batched compare of host copies in the card's memory could not be made: a pass for each span, as with \
+                 VICTORY_CARD_BATCH=0"
+            );
+        })
+        .ok()
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -5117,6 +5573,8 @@ impl Host {
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
+        // Asked once: the plan's two lists go one way (`card_batch`).
+        let batching = work.batch.is_some() && card_batch();
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -5221,6 +5679,9 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // With `card_batch`: the copies with several runs, each
+                    // one's runs as one list of jobs, behind the passes.
+                    let mut lists: Vec<CardJobs> = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -5231,8 +5692,6 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -5250,11 +5709,37 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        let pieces = runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>();
+                        CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
+                        let pass = CardPass {
+                            now: shadow.buffer.GetGPUVirtualAddress(),
+                            hashes: before.GetGPUVirtualAddress(),
+                            skew: runs.first().map_or(0, |r| r.skew),
+                            size: size as u32,
+                            mode: 0,
+                        };
+                        // Several runs: their pieces as jobs, if there is
+                        // room for them.
+                        if batching && runs.len() > 1 {
+                            if let Some(jobs) = work.batch.as_mut().and_then(|batch| batch.jobs(pass, pieces)) {
+                                jobs.write(runs.iter().map(|run| (run, 0)));
+                                lists.push(jobs);
+                                continue;
+                            }
+                            CARD_PASSES[6].fetch_add(1, Ordering::Relaxed);
+                        }
+                        list.SetComputeRootShaderResourceView(1, pass.now);
+                        list.SetComputeRootUnorderedAccessView(2, pass.hashes);
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
+                    }
+                    if let Some(batch) = work.batch.as_ref().filter(|_| !lists.is_empty()) {
+                        let dispatches = batch.record(list, work.differs.0.GetGPUVirtualAddress(), &lists);
+                        CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                        CARD_PASSES[3].fetch_add(dispatches, Ordering::Relaxed);
+                        CARD_PASSES[5].fetch_add(lists.iter().map(|l| u64::from(l.count)).sum::<u64>(), Ordering::Relaxed);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -5352,16 +5837,61 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    // (What is only looked at keeps its hashes: what
+                    // changed there is the next declared range's to land.)
+                    let mode = |r: &CardRange| if flown && !r.picked { 2 } else { 1 };
+                    // With `card_batch`: the ranges of one copy, where it
+                    // has several, as one list of jobs, behind the passes
+                    // of the others. Their results are where a pass of
+                    // their own would put them. (Two of them may hold
+                    // parts of one piece, and with 2 either may be the one
+                    // that flags it: `flagged_pieces`.)
+                    let mut lists: Vec<CardJobs> = Vec::new();
+                    let mut listed = vec![false; if batching { plan.ranges.len() } else { 0 }];
+                    if batching && let Some(batch) = work.batch.as_mut() {
+                        let passes = plan.ranges.iter().map(|r| {
+                            let (_, before, _) = r.shadow.card_sides().filter(|_| r.compared)?;
+                            let pass = CardPass {
+                                now: r.shadow.buffer.GetGPUVirtualAddress(),
+                                hashes: before?.GetGPUVirtualAddress(),
+                                skew: r.span.skew,
+                                size: r.shadow.card_hash_size() as u32,
+                                mode: mode(r),
+                            };
+                            Some((pass, r.span.pieces))
+                        });
+                        for (pass, ranges, pieces) in card_groups(passes) {
+                            if ranges.len() < 2 {
+                                continue;
+                            }
+                            let Some(jobs) = batch.jobs(pass, pieces) else {
+                                CARD_PASSES[6].fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            jobs.write(ranges.iter().map(|&i| (&plan.ranges[i].span, plan.ranges[i].at)));
+                            for i in ranges {
+                                listed[i] = true;
+                            }
+                            lists.push(jobs);
+                        }
+                    }
+                    for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| r.compared) {
+                        if listed.get(i) == Some(&true) {
+                            continue;
+                        }
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        card_pass(list, &r.span, size as u32, r.at, mode(r));
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(batch) = work.batch.as_ref().filter(|_| !lists.is_empty()) {
+                        let dispatches = batch.record(list, work.differs.0.GetGPUVirtualAddress(), &lists);
+                        CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                        CARD_PASSES[4].fetch_add(dispatches, Ordering::Relaxed);
+                        CARD_PASSES[5].fetch_add(lists.iter().map(|l| u64::from(l.count)).sum::<u64>(), Ordering::Relaxed);
                     }
                     list.Close()?;
                     list.cast()
@@ -5414,6 +5944,15 @@ impl Host {
         // not read yet: the area starts again only when none is out.
         if !relay() || work.out == 0 {
             work.taken = 0;
+        }
+        // The jobs of the batched compare (`card_batch`) start again only
+        // when no plan is out, relay or not: the card reads them when a
+        // plan's lists run, and a plan sent ahead ([`late`]) is out while
+        // another is done with.
+        if work.out == 0
+            && let Some(batch) = work.batch.as_mut()
+        {
+            batch.taken = 0;
         }
     }
 
@@ -10714,12 +11253,17 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
-                let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let [passes, pieces, compares, hash_lists, compare_lists, jobs, no_room] =
+                    [0, 1, 2, 3, 4, 5, 6].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if passes + compares > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
-                        if rehash_runs() { "on" } else { "off" }
+                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                         of them {hash_lists:.0} hash passes and {compare_lists:.0} compare passes each over a list of jobs, \
+                         {jobs:.0} jobs in all, and {no_room:.2} lists not made for want of room, their spans a pass each \
+                         (VICTORY_CARD_BATCH=0: every span a pass; now {})",
+                        if rehash_runs() { "on" } else { "off" },
+                        if card_batch() { "on" } else { "off" }
                     );
                 }
             }
