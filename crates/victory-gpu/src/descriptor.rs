@@ -1692,7 +1692,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             if slab::on()
@@ -1740,6 +1740,7 @@ pub(crate) fn record_alive(words: [u32; 3]) -> bool {
 }
 
 /// The words of the record at `handle`, if they are a view's.
+#[allow(dead_code)]
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;

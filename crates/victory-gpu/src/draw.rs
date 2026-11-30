@@ -4009,31 +4009,29 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            let mut selected: Few<u32, 8> = Few::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
             // The descriptors the shader moves halves through are made too,
             // and the table reaches them: they may lie past the range starts
             // the entries give (a range of several views names only its
             // first; review on #927).
-            selected.extend(
-                half.iter()
-                    .filter(|&&(s, _)| s == slot)
-                    .map(|&(_, at)| at / 8),
-            );
-            selected.sort_unstable();
-            selected.dedup();
+            let mut has_half = false;
+            for &(s, at) in half {
+                if s == slot {
+                    has_half = true;
+                    selected.push(at / 8);
+                }
+            }
+            selected.sort_dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -4042,14 +4040,20 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            let has_half = !half.is_empty() && half.iter().any(|&(s, _)| s == slot);
             // The table and what its entries hold (record words).
+            // Cache the first 64 slots' record words on the stack so the fill
+            // loop below avoids a second unaligned read of title memory.
+            let mut cached_words = [[0u32; 3]; 64];
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    if (k as usize) < cached_words.len() {
+                        cached_words[k as usize] = words;
+                    }
+                    h.add(words);
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
                     if has_half && half.contains(&(slot, k * 8)) {
@@ -4082,13 +4086,32 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let recording = self.recording;
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    let k = u.table_offset_dwords / 8;
+                    if (k as usize) < cached_words.len() && u.table_offset_dwords % 8 == 0 {
+                        let w = cached_words[k as usize];
+                        if w[0] != crate::descriptor::VIEW_TAG {
+                            continue;
+                        }
+                        if crate::descriptor::host::with_listed_view_by_words(recording, w, |view| {
+                            readable(list, u.kind, view);
+                        })
+                        .is_some()
+                        {
+                            continue;
+                        }
+                        if let Some(view) = crate::descriptor::view_at(w[1], w[2]) {
+                            readable(list, u.kind, &view);
+                        }
+                        continue;
+                    }
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4158,68 +4181,89 @@ impl State {
             // Batch descriptor copies (`copy_from` / static null copies) and keep
             // dynamic-slot resources directly on this list's `kept_dynamic`.
             let table_batch = crate::descriptor::host::copies_begin(recording);
+            let mut list_epoch = list.epoch();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for (k, used) in group.snapshot_slots(n) {
                 let index = first + k;
                 let handle = table + u64::from(k) * 32;
-                // (What shaders ask of a typed view in a table: its kind.)
-                if !dynamic_view_fast {
-                    host.dynamic_word(index, crate::descriptor::view(handle).as_ref());
+                let words = if (k as usize) < cached_words.len() {
+                    cached_words[k as usize]
+                } else {
+                    // SAFETY: a descriptor slot in title memory.
+                    unsafe { (handle as *const [u32; 3]).read_unaligned() }
+                };
+                if words[0] != crate::descriptor::VIEW_TAG {
+                    host.dynamic_word_raw(index, 0);
+                    host.make_null(index);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
+                    }
+                    continue;
                 }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 // The cache uses the title's format. Half moves need the
                 // unsigned view made in the table path below.
-                if list_views
-                    && !(has_half && half.contains(&(slot, k * 8)))
-                    && let Some(words) = crate::descriptor::record_at(handle)
-                    && let Some((entry_idx, mut listed)) = host.make_listed(recording, words, index)
-                {
-                    if dynamic_view_fast {
-                        host.dynamic_word_raw(index, listed.word);
-                    }
-                    let kind = used
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
-                    if let Some(kind) = kind {
-                        let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
-                                TESTED_DEPTH.set((tested.0, true));
+                let view = if list_views && !(has_half && half.contains(&(slot, k * 8))) {
+                    match host.make_listed(recording, words, index) {
+                        crate::descriptor::host::MakeListed::Cached(entry_idx, mut listed) => {
+                            if dynamic_view_fast {
+                                host.dynamic_word_raw(index, listed.word);
+                            } else {
+                                crate::descriptor::host::with_listed_view(recording, entry_idx, |v| {
+                                    host.dynamic_word(index, Some(v));
+                                });
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view_at(recording, entry_idx) {
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                            let kind = used
+                                .map(|u| u.kind)
+                                .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                            let was = (listed.ready, listed.tabled);
+                            if let Some(kind) = kind {
+                                let tested = TESTED_DEPTH.get();
+                                if kind == ResourceType::Srv && listed.ready.0 == list_epoch && listed.ready.1 == tested.0 {
+                                    if listed.ready.2 {
+                                        TESTED_DEPTH.set((tested.0, true));
+                                    }
+                                } else {
+                                    let ran = crate::descriptor::host::with_listed_view(recording, entry_idx, |view| {
+                                        TESTED_DEPTH.set((tested.0, false));
+                                        readable(list, kind, view);
+                                        TESTED_DEPTH.get().1
+                                    });
+                                    if let Some(depth) = ran {
+                                        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                        list_epoch = list.epoch();
+                                        if kind == ResourceType::Srv {
+                                            listed.ready = (list_epoch, tested.0, depth);
+                                        }
+                                    }
+                                }
                             }
+                            if let Some(title) = title_first
+                                && listed.texture
+                                && listed.tabled != Some((title + k, kind.is_some()))
+                            {
+                                listed.tabled = Some((title + k, kind.is_some()));
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror_after(list, title + k, handle);
+                                }
+                            }
+                            if was != (listed.ready, listed.tabled) {
+                                crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
+                            }
+                            continue;
                         }
+                        crate::descriptor::host::MakeListed::NotCached(v) => Some(v),
+                        crate::descriptor::host::MakeListed::Empty => None,
                     }
-                    if let Some(title) = title_first
-                        && listed.texture
-                        && listed.tabled != Some((title + k, kind.is_some()))
-                    {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
-                            host.mirror_after(list, title + k, handle);
-                        }
-                    }
-                    if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed_at(recording, entry_idx, listed);
-                    }
-                    continue;
-                }
-                let view = crate::descriptor::view(handle);
-                if dynamic_view_fast {
-                    host.dynamic_word(index, view.as_ref());
-                }
+                } else {
+                    crate::descriptor::view_at(words[1], words[2])
+                };
                 match view {
                     Some(View::Constant(address, size)) => {
+                        host.dynamic_word_raw(index, 0);
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -4253,6 +4297,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
+                        host.dynamic_word(index, Some(&view));
                         match halved(self, slot, k * 8) {
                             Some(shown) => host.make_at(index, &shown),
                             None => host.make_at(index, &view),
@@ -4262,6 +4307,7 @@ impl State {
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                            list_epoch = list.epoch();
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4278,6 +4324,7 @@ impl State {
                         }
                     }
                     None => {
+                        host.dynamic_word_raw(index, 0);
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -5022,6 +5069,28 @@ impl<T: Copy, const N: usize> Few<T, N> {
                 self.many.extend_from_slice(&self.few);
             }
             self.many.push(what);
+        }
+    }
+}
+
+impl<T: Copy + Ord, const N: usize> Few<T, N> {
+    fn sort_dedup(&mut self) {
+        if self.many.is_empty() {
+            if self.len > 1 {
+                let slice = &mut self.few[..self.len];
+                slice.sort_unstable();
+                let mut w = 1usize;
+                for r in 1..self.len {
+                    if slice[r] != slice[w - 1] {
+                        slice[w] = slice[r];
+                        w += 1;
+                    }
+                }
+                self.len = w;
+            }
+        } else {
+            self.many.sort_unstable();
+            self.many.dedup();
         }
     }
 }

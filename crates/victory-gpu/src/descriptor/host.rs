@@ -26,8 +26,12 @@ impl Slots {
     }
 
     fn put(&self, slot: u32) {
-        if let Some(bits) = self.0.get(slot as usize / 64) {
-            bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let bit = 1 << (slot % 64);
+        if let Some(bits) = self.0.get(slot as usize / 64)
+            && bits.load(Acquire) & bit == 0
+        {
+            bits.fetch_or(bit, AcqRel);
         }
     }
 
@@ -3286,16 +3290,24 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<(u32, Listed)> {
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> MakeListed {
         if self.sampler || words[0] != super::VIEW_TAG {
-            return None;
+            return MakeListed::Empty;
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                let Some(lv) = ListViews::new() else {
+                    return match super::view_at(words[1], words[2]) {
+                        Some(v) => MakeListed::NotCached(v),
+                        None => MakeListed::Empty,
+                    };
+                };
+                *views = Some(lv);
             }
-            let views = views.as_mut()?;
+            let Some(views) = views.as_mut() else {
+                return MakeListed::Empty;
+            };
             if views.recording != recording {
                 views.recording = recording;
                 let frame = crate::frame::current();
@@ -3320,7 +3332,7 @@ impl HostHeap {
                 let entry = &mut views.entries[entry_idx as usize];
                 if entry.recording != recording {
                     if !super::record_alive(words) {
-                        return None;
+                        return MakeListed::Empty;
                     }
                     entry.recording = recording;
                     entry.listed.ready = (0, 0, false);
@@ -3328,11 +3340,14 @@ impl HostHeap {
                 }
                 entry_idx as usize
             } else {
-                let view = super::view_at(words[1], words[2])?;
+                let Some(view) = super::view_at(words[1], words[2]) else {
+                    return MakeListed::Empty;
+                };
                 let at = 2 * views.entries.len() as u32;
                 // Transient per-draw ring-buffer CBVs are handled directly on the
                 // dynamic slot via `constant_raw_at_known` without polluting
-                // `ListViews`. Buffer SRVs/UAVs (`d[1] == 1`) are never waiting textures.
+                // `ListViews`. Return the already-read `View` so callers skip a
+                // second `view_at` slab lookup.
                 let waiting_tex = match &view {
                     View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) if d[1] == 1 => {
                         false
@@ -3343,10 +3358,12 @@ impl HostHeap {
                     _ => false,
                 };
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || waiting_tex {
-                    return None;
+                    return MakeListed::NotCached(view);
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                    return MakeListed::NotCached(view);
+                };
                 let word = view_stride(&view).unwrap_or(0) | view_kind(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3369,7 +3386,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.keep_ref(index, made.kept.as_ref());
-            Some((entry_idx as u32, made.listed))
+            MakeListed::Cached(entry_idx as u32, made.listed)
         })
     }
 
@@ -7607,13 +7624,37 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-/// The view of entry `entry_idx` in `recording` (O(1) direct index without re-hashing).
-pub(crate) fn listed_view_at(recording: u64, entry_idx: u32) -> Option<View> {
+/// Outcome of [`HostHeap::make_listed`]: avoids dropping and re-reading views
+/// (such as per-draw ring-buffer CBVs) that intentionally bypass `ListViews`.
+pub(crate) enum MakeListed {
+    Cached(u32, Listed),
+    NotCached(View),
+    Empty,
+}
+
+/// Calls `f` with a shared reference to the cached `View` at `entry_idx` in
+/// `recording`, avoiding a `View::clone()` on every `readable` call.
+pub(crate) fn with_listed_view<R>(recording: u64, entry_idx: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.entries.get(entry_idx as usize).map(|e| e.view.clone())
+        views.entries.get(entry_idx as usize).map(|e| f(&e.view))
+    })
+}
+
+/// Calls `f` with a shared reference to the cached `View` matching `words` in
+/// `recording`, avoiding `descriptor::view` global slab lookups and `View::clone()`
+/// on `fresh_tables` hits.
+pub(crate) fn with_listed_view_by_words<R>(recording: u64, words: [u32; 3], f: impl FnOnce(&View) -> R) -> Option<R> {
+    if recording == 0 || words[0] != super::VIEW_TAG {
+        return None;
+    }
+    LIST_VIEWS.with(|views| {
+        let views = views.borrow();
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        let &idx = views.index.get(&list_view_key(words))?;
+        let entry = views.entries.get(idx as usize)?;
+        (entry.recording == recording).then(|| f(&entry.view))
     })
 }
 

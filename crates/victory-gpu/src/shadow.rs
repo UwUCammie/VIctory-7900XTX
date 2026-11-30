@@ -5503,17 +5503,76 @@ struct InPlaceMeta {
     shadow_len: u64,
 }
 
-/// Safe sub-range `(start, limit, end, changed, shadow)` of a [`BUFFERS`]
-/// entry: for any `[a, e)` with `start <= a < limit` and `e <= end`, no other
-/// key in `BUFFERS` can match ahead of this entry while `BUFFERS_CHANGED == changed`.
-struct FoundRange {
+const FOUND_RANGE_LOOSE_BIT: u64 = 1u64 << 63;
+
+/// Hot 32-byte scan key for [`FoundRangesCache`] (2 keys per 64-byte cache line):
+/// for any `[a, e)` with `start <= a < limit` and `e <= end`, no other key in
+/// `BUFFERS` can match ahead of this entry while `BUFFERS_CHANGED == changed`.
+/// Bit 63 of `changed_loose` encodes `is_loose`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FoundRangeKey {
     start: u64,
     limit: u64,
     end: u64,
-    changed: u64,
-    is_loose: bool,
+    changed_loose: u64,
+}
+
+/// Cold payload paired by index with [`FoundRangeKey`], touched only on a hit.
+struct FoundRangeVal {
     in_place: Option<InPlaceMeta>,
     shadow: std::sync::Weak<Shadow>,
+}
+
+/// Structure-of-Arrays MRU range cache keeping hot 32-byte keys tightly packed
+/// in L1 separately from `InPlaceMeta` and `Weak<Shadow>`.
+struct FoundRangesCache {
+    keys: Vec<FoundRangeKey>,
+    vals: Vec<FoundRangeVal>,
+}
+
+impl FoundRangesCache {
+    const fn new() -> Self {
+        Self { keys: Vec::new(), vals: Vec::new() }
+    }
+
+    #[inline]
+    fn prune_stale(&mut self, changed: u64) {
+        if self.keys.first().is_some_and(|r| (r.changed_loose & !FOUND_RANGE_LOOSE_BIT) != changed) {
+            let mut keep = 0usize;
+            for i in 0..self.keys.len() {
+                if (self.keys[i].changed_loose & !FOUND_RANGE_LOOSE_BIT) == changed {
+                    if keep != i {
+                        self.keys.swap(keep, i);
+                        self.vals.swap(keep, i);
+                    }
+                    keep += 1;
+                }
+            }
+            self.keys.truncate(keep);
+            self.vals.truncate(keep);
+        }
+    }
+
+    #[inline]
+    fn find_pos(&self, address: u64, end: u64, len: u64, changed: u64) -> Option<usize> {
+        let exact = changed;
+        let loose = changed | FOUND_RANGE_LOOSE_BIT;
+        self.keys.iter().position(|r| {
+            address >= r.start
+                && address < r.limit
+                && end <= r.end
+                && (r.changed_loose == exact || (len > 1 && r.changed_loose == loose))
+        })
+    }
+
+    #[inline]
+    fn promote(&mut self, pos: usize) {
+        if pos > 0 {
+            self.keys.swap(pos, pos - 1);
+            self.vals.swap(pos, pos - 1);
+        }
+    }
 }
 
 thread_local! {
@@ -5523,7 +5582,7 @@ thread_local! {
     /// (7 % of the recording threads' time, profile waits-1).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
     /// MRU safe sub-ranges of [`BUFFERS`] entries (`VICTORY_FIND_RANGE`).
-    static FOUND_RANGES: std::cell::RefCell<Vec<FoundRange>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FOUND_RANGES: std::cell::RefCell<FoundRangesCache> = const { std::cell::RefCell::new(FoundRangesCache::new()) };
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5548,17 +5607,10 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = if find_range() {
         FOUND_RANGES.with(|f| {
             let mut f = f.borrow_mut();
-            let pos = f.iter().position(|r| {
-                r.changed == changed
-                    && (!r.is_loose || len > 1)
-                    && address >= r.start
-                    && address < r.limit
-                    && end <= r.end
-            })?;
-            let got = f[pos].shadow.upgrade()?;
-            if pos > 0 {
-                f.swap(pos, pos - 1);
-            }
+            f.prune_stale(changed);
+            let pos = f.find_pos(address, end, len, changed)?;
+            let got = f.vals[pos].shadow.upgrade()?;
+            f.promote(pos);
             Some(got)
         })
     } else {
@@ -5618,23 +5670,13 @@ pub(crate) fn with_in_place<R>(
     let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     FOUND_RANGES.with(|cell| {
         let mut ranges = cell.borrow_mut();
-        if ranges.first().is_some_and(|r| r.changed != changed) {
-            ranges.retain(|r| r.changed == changed);
-        }
-        let pos = ranges.iter().position(|r| {
-            r.changed == changed
-                && (!r.is_loose || len > 1)
-                && address >= r.start
-                && address < r.limit
-                && end <= r.end
-        })?;
-        let ip = ranges[pos].in_place.as_ref()?;
+        ranges.prune_stale(changed);
+        let pos = ranges.find_pos(address, end, len, changed)?;
+        let ip = ranges.vals[pos].in_place.as_ref()?;
         let gpu = ip.gpu + (address - ip.shadow_start);
         let left = (ip.shadow_start + ip.shadow_len).saturating_sub(address);
         let out = f(&ip.buffer, ip.buf_base, ip.buf_width, gpu, left);
-        if pos > 0 {
-            ranges.swap(pos, pos - 1);
-        }
+        ranges.promote(pos);
         Some(out)
     })
 }
@@ -5654,25 +5696,23 @@ fn remember_range(start: u64, limit: u64, end: u64, changed: u64, is_loose: bool
             shadow_len: shadow.len,
         }
     });
+    let changed_loose = changed | if is_loose { FOUND_RANGE_LOOSE_BIT } else { 0 };
     FOUND_RANGES.with(|f| {
         let mut f = f.borrow_mut();
-        if f.first().is_some_and(|r| r.changed != changed) {
-            f.retain(|r| r.changed == changed);
-        }
-        if let Some(pos) = f.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
-            f[pos].changed = changed;
-            f[pos].is_loose = is_loose;
-            f[pos].in_place = in_place;
-            f[pos].shadow = Arc::downgrade(shadow);
-            if pos > 0 {
-                f.swap(pos, pos - 1);
-            }
+        f.prune_stale(changed);
+        if let Some(pos) = f.keys.iter().position(|r| r.start == start && r.limit == limit && r.end == end) {
+            f.keys[pos].changed_loose = changed_loose;
+            f.vals[pos].in_place = in_place;
+            f.vals[pos].shadow = Arc::downgrade(shadow);
+            f.promote(pos);
             return;
         }
-        if f.len() == FOUND_RANGES_MOST {
-            f.pop();
+        if f.keys.len() == FOUND_RANGES_MOST {
+            f.keys.pop();
+            f.vals.pop();
         }
-        f.insert(0, FoundRange { start, limit, end, changed, is_loose, in_place, shadow: Arc::downgrade(shadow) });
+        f.keys.insert(0, FoundRangeKey { start, limit, end, changed_loose });
+        f.vals.insert(0, FoundRangeVal { in_place, shadow: Arc::downgrade(shadow) });
     });
 }
 
