@@ -3978,17 +3978,67 @@ pub(crate) fn settle_for_fence() {
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
-/// a queue does for the lists it ran (`crate::list::recycle`).
+/// a queue does for the lists it ran (`crate::list::recycle`). A list goes
+/// back to the pool only once reset, whichever thread does it; two threads
+/// landing at once take different flights out of the line.
 fn land() {
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        #[cfg(feature = "diagnostics")]
+        LAND_US[2].fetch_max(n as u64, Ordering::Relaxed);
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
 }
+
+/// [`land`], its time counted for the frame line ([`LAND_US`]): `who` 0
+/// the submitting thread, 1 the helper thread.
+fn land_by(who: usize) {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    land();
+    #[cfg(feature = "diagnostics")]
+    LAND_US[who].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = who;
+}
+
+/// For the frame line: microseconds in [`land`] on the submitting thread
+/// and on the helper thread, and the most flights one landing reset.
+#[cfg(feature = "diagnostics")]
+static LAND_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the submitting thread leaves the landed host lists to the helper
+/// thread (`victory-late-wait`) instead of resetting them after each
+/// submission sent ahead (on by default; `VICTORY_LAND_ASIDE=0`: reset by
+/// the submitting thread, as before). Every flight put in `line.landed`
+/// wakes the helper, which lands after it (`relay_land` and [`Host::settle`]
+/// set `poke`; it lands after its own settles). TaynanGT/Vice-Tay d0766573
+/// (#284); VIctory-NVIDIA #1298: "after the sending" 3.6 → 0.1 ms a frame on
+/// the submitting thread. A/B-able as `VICTORY_AB=<s>,VICTORY_LAND_ASIDE` in
+/// diagnostics builds: the line is the same either way, so a flip between
+/// two submissions is safe.
+fn land_aside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_ASIDE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Set once the helper thread is up and waits on [`LINE_MOVED`]: until
+/// then (or if it could not start) the submitting thread lands.
+static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With [`land_aside`]: more flights than this ready to land (past the bury
+/// lag) and the submitting thread lands them itself, so that lists do not
+/// pile up while the helper is held up (and the pool runs dry, making new
+/// ones).
+const LAND_ASIDE_MOST: usize = 64;
 
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
@@ -4005,6 +4055,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_UP.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -4022,7 +4073,7 @@ fn late_helper() {
         };
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
+            land_by(1);
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -4046,7 +4097,7 @@ fn late_helper() {
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
-        land();
+        land_by(1);
         crate::queue::release_held(false);
     }
 }
@@ -4404,6 +4455,21 @@ fn late_line(frames: f64) {
                 t[2],
             );
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let [submitting, helper, most] = [0, 1, 2].map(|i| LAND_US[i].swap(0, Ordering::Relaxed));
+        let (waiting, kept) = {
+            let line = line();
+            (line.landed.len().saturating_sub(bury_lag() as usize), line.landed.len())
+        };
+        tracing::info!(
+            "landed host lists reset and given back per frame: {:.2} ms by the submitting thread, {:.2} ms by the helper thread \
+             (VICTORY_LAND_ASIDE={}); at most {most} flights in one landing; {waiting} flights waiting to land now, of {kept} kept",
+            submitting as f64 / 1000.0 / frames,
+            helper as f64 / 1000.0 / frames,
+            u8::from(land_aside()),
+        );
     }
     crate::land::log(frames);
     if place::on() {
@@ -6002,9 +6068,10 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, ready) = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, landed, .. } = &mut *line;
+            let ready = landed.len().saturating_sub(bury_lag() as usize);
             join_ranges(
                 written,
                 sent.back
@@ -6025,7 +6092,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            (*flying >= late_most(), ready)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6042,8 +6109,13 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        // With the helper up, it lands: every flight put in `line.landed`
+        // wakes it ([`land_aside`]). Unless too many wait for it.
+        if land_aside() && LATE_HELPER_UP.load(Ordering::Acquire) && ready <= LAND_ASIDE_MOST {
+            return;
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        land_by(0);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
