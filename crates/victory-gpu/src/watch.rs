@@ -761,6 +761,134 @@ impl Drop for Asking {
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+
+    /// Ranges `(first_page, last_page)` the kernel refused on this thread,
+    /// the [`refusals_stand`] epoch they stand under, and how many entries
+    /// of [`GIVEN`] this thread has already processed.
+    static REFUSED: std::cell::RefCell<(u64, u64, std::collections::HashSet<(usize, usize)>)> =
+        std::cell::RefCell::new((u64::MAX, 0, std::collections::HashSet::new()));
+}
+
+/// Memory the title was given near a refused range (pages, first and past
+/// the last), the last [`GIVEN_KEPT`] of it, and how many were ever put in.
+static GIVEN: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> =
+    Mutex::new((0, std::collections::VecDeque::new()));
+/// [`GIVEN`]'s count, read with no lock.
+static GIVEN_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Counts every allocation notification (even when no refusal has yet marked
+/// its vicinity) so a concurrent allocation prevents a late refusal from
+/// hiding newly watchable memory (VIctory-NVIDIA #3779).
+static ALLOCATIONS_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const GIVEN_KEPT: usize = 256;
+
+/// The MiB of address space a refused range touched, hashed to one bit each:
+/// memory given anywhere else is not put in [`GIVEN`].
+static NEAR: [std::sync::atomic::AtomicU64; 128] = [const { std::sync::atomic::AtomicU64::new(0) }; 128];
+
+/// The bits of [`NEAR`] for the MiB of `[at, end)`, `f` called on each
+/// `(word, bit)` until it returns `false`; all of them past 8,192 MiB.
+fn near_bits(at: usize, end: usize, mut f: impl FnMut(usize, u64) -> bool) {
+    let (from, to) = (at >> 20, end.saturating_sub(1).max(at) >> 20);
+    if to - from >= 8192 {
+        for word in 0..NEAR.len() {
+            if !f(word, u64::MAX) {
+                return;
+            }
+        }
+        return;
+    }
+    for mib in from..=to {
+        let hash = (mib as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51;
+        if !f(hash as usize / 64, 1 << (hash % 64)) {
+            return;
+        }
+    }
+}
+
+/// Whether ranges `GetWriteWatch` refused are cached per thread for 64 frames
+/// (`VICTORY_REFUSED_KEEP=0`: every asking goes to the kernel, as before).
+fn keep_refusals() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFUSED_KEEP") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFUSED_KEEP").is_none_or(|v| v != "0"))
+}
+
+/// Refusal cache epoch: 64-frame buckets.
+fn refusals_stand() -> u64 {
+    crate::frame::current() / 64
+}
+
+/// Records that the title was given memory at `[at, at + len)`: overlapping
+/// cached refusals are invalidated so newly watchable memory is probed again.
+fn refusals_given(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{Release, SeqCst};
+    if len == 0 {
+        return;
+    }
+    // Always bump `ALLOCATIONS_TOLD` even if `VICTORY_REFUSED_KEEP` is toggled
+    // off in an A/B phase, so re-enabling cannot publish a stale refusal.
+    ALLOCATIONS_TOLD.fetch_add(1, SeqCst);
+    let mut near = false;
+    near_bits(at, at.saturating_add(len), |word, bit| {
+        near = NEAR[word].load(SeqCst) & bit != 0;
+        !near
+    });
+    if !near {
+        return;
+    }
+    let mut g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    g.1.push_back((at / PAGE, at.saturating_add(len).div_ceil(PAGE)));
+    if g.1.len() > GIVEN_KEPT {
+        g.1.pop_front();
+    }
+    g.0 += 1;
+    GIVEN_TOLD.store(g.0, Release);
+}
+
+/// Accesses this thread's refusal cache after applying any epoch rollover or
+/// overlapping allocation invalidations from [`GIVEN`].
+fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) -> T) -> T {
+    use std::sync::atomic::Ordering::Acquire;
+    let stand = refusals_stand();
+    REFUSED.with(|r| {
+        let mut r = r.borrow_mut();
+        let (at, seen, ranges) = &mut *r;
+        if *at != stand {
+            *at = stand;
+            *seen = GIVEN_TOLD.load(Acquire);
+            ranges.clear();
+        } else if GIVEN_TOLD.load(Acquire) != *seen {
+            let g = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+            let new = (g.0 - *seen) as usize;
+            if new > g.1.len() {
+                ranges.clear();
+            } else {
+                for &(a, b) in g.1.iter().skip(g.1.len() - new) {
+                    ranges.retain(|&(first, last)| b <= first || last <= a);
+                }
+            }
+            *seen = g.0;
+        }
+        f(ranges)
+    })
+}
+
+/// Caches a refusal for `[first, last)` only if no allocation notification
+/// occurred since `allocations` was sampled before the kernel probe.
+fn remember_refusal(first: usize, last: usize, allocations: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    near_bits(first * PAGE, last * PAGE, |word, bit| {
+        NEAR[word].fetch_or(bit, SeqCst);
+        true
+    });
+    refusals(|ranges| {
+        if ALLOCATIONS_TOLD.load(SeqCst) == allocations {
+            ranges.insert((first, last));
+        }
+    });
 }
 
 /// Whether an asking walks the pages without the kernel's reset, and resets
@@ -824,8 +952,13 @@ fn spread_each<T: Send + Sync>(n: usize, each: impl Fn(usize) -> T + Sync) -> Ve
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let keep_ref = keep_refusals();
+    if keep_ref && refusals(|r| r.contains(&(first, last))) {
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -833,6 +966,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        let allocations = keep_ref.then(|| ALLOCATIONS_TOLD.load(SeqCst));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let keep = no_reset();
@@ -853,6 +987,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            if let Some(allocations) = allocations {
+                remember_refusal(first, last, allocations);
+            }
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
@@ -2633,6 +2770,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    refusals_given(at, len);
     if len != 0 {
         invalidate_res_range(at, len);
     }
@@ -7467,5 +7605,48 @@ mod rearm_tests {
             VirtualFree(b as *mut _, 0, MEM_RELEASE);
             VirtualFree(plain as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn refused_keep_caches_and_invalidates_on_allocation() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // Non-watched allocation: `GetWriteWatch` refuses it.
+        // SAFETY: plain private allocation.
+        let plain = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(plain != 0);
+        let (first, last) = (plain / PAGE, (plain + BLOCK) / PAGE);
+        refusals(|r| r.clear());
+
+        assert!(kernel_written(first, last).is_none());
+        assert!(refusals(|r| r.contains(&(first, last))), "refused range should be cached");
+
+        // Unrelated allocation should not evict our entry.
+        title_memory_allocated(plain + 16 * BLOCK, BLOCK);
+        assert!(refusals(|r| r.contains(&(first, last))), "non-overlapping allocation must keep cache entry");
+
+        // Overlapping allocation must invalidate it.
+        title_memory_allocated(plain, BLOCK);
+        assert!(!refusals(|r| r.contains(&(first, last))), "overlapping allocation must invalidate refused entry");
+
+        // SAFETY: our allocation.
+        unsafe {
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn refused_keep_generation_blocks_stale_insert() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (first, last) = (0x12340usize, 0x12344usize);
+        refusals(|r| r.clear());
+
+        let gen_before = ALLOCATIONS_TOLD.load(SeqCst);
+        // Simulate a concurrent allocation notification arriving while a probe was in flight.
+        refusals_given(first * PAGE, (last - first) * PAGE);
+        remember_refusal(first, last, gen_before);
+        assert!(
+            !refusals(|r| r.contains(&(first, last))),
+            "stale refusal must not be cached after a concurrent allocation notification"
+        );
     }
 }
