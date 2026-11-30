@@ -758,6 +758,49 @@ impl Drop for Asking {
     }
 }
 
+/// Multiple disjoint ranges held atomically in [`ASKING`] until dropped
+/// (falls back to holding `(0, usize::MAX)` when more than 32 ranges are passed).
+struct Askings(Vec<(usize, usize)>);
+
+impl Askings {
+    fn hold_or_all(ranges: &[(usize, usize)]) -> Askings {
+        let wanted: Vec<(usize, usize)> = if ranges.len() > 32 {
+            vec![(0, usize::MAX)]
+        } else {
+            ranges.to_vec()
+        };
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let overlaps = |held: &[(usize, usize)]| {
+            held.iter()
+                .any(|&(a, b)| wanted.iter().any(|&(f, l)| a < l && f < b))
+        };
+        if overlaps(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while overlaps(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&wanted);
+        Askings(wanted)
+    }
+}
+
+impl Drop for Askings {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &range in &self.0 {
+            if let Some(i) = held.iter().position(|&r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3715,6 +3758,290 @@ fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
     cover(g, from, to, Some(claims));
 }
 
+/// Whether a submission batches its view-memory guard passes in one round
+/// on the submit thread after [`ask_once`] (`VICTORY_GUARD_BATCH=1`; off by
+/// default: each refresh guards its own range individually; A/B-able by
+/// that name).
+///
+/// Off by default here (pull request 69 had it on): in town and at the boat
+/// the frame is the same with it, the submitting thread takes 2.3 ms more
+/// processor time a frame, the guards' lock is held for the whole pass,
+/// and the only two boat runs of 54 in which the lead had no beard had it
+/// on, which was not shown to be its doing (docs/linux-wine.md, "Kept
+/// write-watch refusals in, guards set ahead out").
+fn guard_batch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARD_BATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GUARD_BATCH"))
+}
+
+/// Guards the view-memory refresh ranges of a submission in one batched pass
+/// on the submit thread right after [`ask_once`], noting written pages in the
+/// journal and publishing clean blocks so subsequent refreshes take the
+/// lock-free [`published`] fast path without contending on [`GUARDS`].
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    if guard_batch() {
+        guard_ahead_now(ranges);
+    }
+}
+
+/// [`guard_ahead`] whatever `VICTORY_GUARD_BATCH` says (the tests' way in).
+fn guard_ahead_now(ranges: &[(usize, usize)]) {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !light() || ranges.len() < 2 || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end && !published(start, end))
+        .map(|&(start, end)| (start / BLOCK, end.div_ceil(BLOCK)))
+        .collect();
+    if pieces.len() < 2 {
+        return;
+    }
+    {
+        // What the kernel answered already stands in the journal.
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    install();
+    let p6 = port_guard();
+    let mut unknown = Vec::new();
+    {
+        let split_known = |g: &Guards, pieces: &mut Vec<(usize, usize)>, unknown: &mut Vec<(usize, usize)>| {
+            pieces.retain(|&(first, last)| {
+                let known = PROTECTED.any(first, first + 1)
+                    || (p6 && VIEWS.all(first, last))
+                    || g.protected.contains(first)
+                    || g.absent.contains(first);
+                if !known {
+                    unknown.push((first, last));
+                }
+                known
+            });
+        };
+        if p6 {
+            let g = guards_timed_shared();
+            split_known(&g, &mut pieces, &mut unknown);
+        } else {
+            let g = guards_timed();
+            split_known(&g, &mut pieces, &mut unknown);
+        }
+    }
+    for (first, last) in unknown {
+        if is_view(first * BLOCK, last * BLOCK) {
+            pieces.push((first, last));
+        }
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let blocks = joined_ranges(pieces);
+    let _held = Askings::hold_or_all(&blocks);
+    #[cfg(feature = "diagnostics")]
+    let guarding = std::time::Instant::now();
+
+    // First pass under GUARDS: drop already-clean ranges and gather unsure holes.
+    let mut active: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    let mut unsure: Vec<usize> = Vec::new();
+    {
+        let mut collect = |g: &Guards| {
+            for &(first, last) in &blocks {
+                if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    continue;
+                }
+                active.push((first, last));
+                unsure.extend(g.absent.range(first..last).filter(|block| !g.held.contains(*block)));
+            }
+        };
+        if p6 {
+            collect(&guards_timed_shared());
+        } else {
+            collect(&guards_timed());
+        }
+    }
+    if active.is_empty() {
+        return;
+    }
+
+    // Query Windows outside the lock for holes that may have been committed.
+    let mut came: Vec<(usize, bool)> = Vec::new();
+    let mut uncommitted_until = 0usize;
+    for block in unsure {
+        if block >= uncommitted_until {
+            uncommitted_until = uncommitted_end(block);
+            #[cfg(feature = "diagnostics")]
+            tally(9, 1);
+        }
+        if block >= uncommitted_until {
+            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+        }
+    }
+
+    let rest = rest();
+    let mut written = Vec::new();
+    if p6 {
+        if !came.is_empty() {
+            if guards_skip() && came.iter().all(|&(_, view)| view) {
+                let g = guards_timed_shared();
+                for &(block, _) in &came {
+                    g.absent.remove(block);
+                }
+            } else {
+                let mut g = guards_timed();
+                for &(block, view) in &came {
+                    if g.absent.remove(block) && !view {
+                        g.foreign.insert(block);
+                    }
+                }
+            }
+        }
+        for &(first, last) in &active {
+            if !VIEWS.all(first, last) {
+                (first..last).for_each(|block| VIEWS.set(block));
+            }
+        }
+        port6_count(P6_GUARDS, 1);
+        let g = guards_timed_shared();
+        #[cfg(feature = "diagnostics")]
+        tally(4, 1);
+        for &(first, last) in &active {
+            let start_idx = written.len();
+            for word in first / 64..last.div_ceil(64) {
+                let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+                written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+            }
+            let mut run: Option<(usize, usize)> = None;
+            for &block in &written[start_idx..] {
+                if let Some((from, to)) = run
+                    && to != block
+                {
+                    protect_claimed(&g, from, to);
+                    run = None;
+                }
+                if BESIDE.take(block) {
+                    put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if g.protected.contains(block) {
+                    if let Some((from, to)) = run.take() {
+                        protect_claimed(&g, from, to);
+                    }
+                    if g.clean.contains(block) {
+                        continue;
+                    }
+                    let mut claims = Claims::wait_for(&[block]);
+                    if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
+                        g.clean.insert(block);
+                    }
+                } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                    run = Some((run.map_or(block, |r| r.0), block + 1));
+                } else if let Some((from, to)) = run.take() {
+                    protect_claimed(&g, from, to);
+                }
+            }
+            if let Some((from, to)) = run {
+                protect_claimed(&g, from, to);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::faultbook::note(
+                crate::faultbook::What::Asked,
+                first,
+                last,
+                (written.len() - start_idx) as u64,
+            );
+        }
+        drop(g);
+    } else {
+        let mut g = guards_timed();
+        #[cfg(feature = "diagnostics")]
+        tally(4, 1);
+        for &(block, view) in &came {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
+        }
+        for &(first, last) in &active {
+            let start_idx = written.len();
+            for word in first / 64..last.div_ceil(64) {
+                let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+                written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+            }
+            let mut run: Option<(usize, usize)> = None;
+            for &block in &written[start_idx..] {
+                if let Some((from, to)) = run
+                    && to != block
+                {
+                    protect(&g, from, to);
+                    run = None;
+                    drop(g);
+                    g = guards_timed();
+                }
+                if BESIDE.take(block) {
+                    put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if g.protected.contains(block) {
+                    if let Some((from, to)) = run.take() {
+                        protect(&g, from, to);
+                    }
+                    if g.clean.contains(block) {
+                        continue;
+                    }
+                    if cover(&g, block, block + 1, None) {
+                        g.clean.insert(block);
+                    }
+                } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                    run = Some((run.map_or(block, |r| r.0), block + 1));
+                } else if let Some((from, to)) = run.take() {
+                    protect(&g, from, to);
+                }
+            }
+            if let Some((from, to)) = run {
+                protect(&g, from, to);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::faultbook::note(
+                crate::faultbook::What::Asked,
+                first,
+                last,
+                (written.len() - start_idx) as u64,
+            );
+        }
+        drop(g);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        let us = guarding.elapsed().as_micros() as u64;
+        add(C::GuardUs, us);
+        add(C::Watches, 1);
+        add(C::WatchUs, us);
+        slow(us);
+    }
+
+    if !written.is_empty() {
+        if port_journal() {
+            let pairs: Vec<(usize, u16)> = written.iter().map(|&p| (p, WHOLE)).collect();
+            note_shared(&pairs);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &page in &written {
+                j.notes.note(page, WHOLE, now);
+            }
+        }
+        publish(&written);
+    }
+}
+
 /// Reservations of the title's in which memory comes to be only as its
 /// physical pages shown there, and which the host does not call views: under
 /// Wine the runtime shows those pages with the host kernel's `mmap` in plain
@@ -6404,6 +6731,52 @@ mod tests {
         assert!(!published(one + BLOCK, one + SIZE) && !published(two + BLOCK, two + SIZE));
         let told = |at: usize| ask(at).1.iter().find(|w| w.0 == (at + BLOCK) / PAGE).map_or(0, |w| w.1);
         assert!(told(two) > before && told(one) > before);
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    #[test]
+    fn guard_ahead_batches_and_preserves_writes() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
+        for at in [one, two, one, two] {
+            ask(at);
+        }
+        assert!(published(one, one + SIZE) && published(two, two + SIZE));
+        let (before_one, _) = ask(one);
+        let (before_two, _) = ask(two);
+
+        // Dirty block 0 of `one` and block 1 of `two`.
+        // SAFETY: committed views handled by our guard VEH.
+        unsafe {
+            (one as *mut u8).write(0x11);
+            ((two + BLOCK) as *mut u8).write(0x22);
+        }
+        assert!(!published(one, one + BLOCK));
+        assert!(!published(two + BLOCK, two + SIZE));
+
+        // Batch-guard both ranges in one pass.
+        guard_ahead_now(&[(one, one + BLOCK), (two + BLOCK, two + SIZE)]);
+        assert!(published(one, one + BLOCK), "guard_ahead should re-publish clean block 0");
+        assert!(published(two + BLOCK, two + SIZE), "guard_ahead should re-publish clean block 1");
+
+        // Subsequent `writes` via the lock-free published fast path must still report both writes.
+        let (_, w1) = ask(one);
+        let (_, w2) = ask(two);
+        let e1 = w1.iter().find(|w| w.0 == one / PAGE).map_or(0, |w| w.1);
+        let e2 = w2.iter().find(|w| w.0 == (two + BLOCK) / PAGE).map_or(0, |w| w.1);
+        assert!(e1 > before_one, "write to view 1 lost after guard_ahead");
+        assert!(e2 > before_two, "write to view 2 lost after guard_ahead");
+
+        // A write after `guard_ahead` must clear published and be observed on the next `writes`.
+        let (after_batch, _) = ask(one);
+        // SAFETY: committed view handled by our guard VEH.
+        unsafe { (one as *mut u8).write(0x33) };
+        assert!(!published(one, one + BLOCK));
+        let (_, w1_next) = ask(one);
+        let e1_next = w1_next.iter().find(|w| w.0 == one / PAGE).map_or(0, |w| w.1);
+        assert!(e1_next > after_batch, "post-batch write lost");
+
         drop_views(section, &[one, two], SIZE);
     }
 

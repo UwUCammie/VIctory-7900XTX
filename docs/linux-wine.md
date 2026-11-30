@@ -2276,8 +2276,11 @@ tell them apart. Open as its own issue; **one boat run a side no longer proves a
 a change is judged against the branch's own rate, by turns. Pictures:
 `~/Games/victory-logs/i59-pictures/` (`series-*.png`, `torso-*.png`, `beard-*.png`).
 
-`VICTORY_GUARD_BATCH` stays on the fork's branch `i59-pr69` (the whole pull request with
-`d18e642a`'s fix), and the pull request stays open for it.
+`VICTORY_GUARD_BATCH` was merged later the same day, off by default (`VICTORY_GUARD_BATCH=1`
+turns it on; A/B-able): the code is in the branch and the pull request is closed, and
+nothing changes for a run that does not ask for it. What is above stands for it on: no
+frame gain, 2.3 ms more processor time on the submitting thread, the boat's beard not
+cleared.
 
 From run 392 on, AMD's `amd_fidelityfx_upscaler_dx12.dll` is Cyberpunk 2077's copy
 (4.1.1.2740) in `~/.local/share/victory/fidelityfx`: Forza Horizon 6's folder, where the
