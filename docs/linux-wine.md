@@ -2029,9 +2029,43 @@ gfx engine was 93 and 91 % busy, so the pace is still the card's. Hashing every 
 instead of every 8th: nothing either way. Texture refreshes cost only 3.8-4.4 ms a frame
 over all threads here, against 31 ms in its author's outdoor scene, where 64 gave 18.7. Its
 author measured mimalloc at 49.5 against 53.8 ms a frame on an RX 7900 XT. No card hang.
-Neither is put in `play-1080p.sh`. Issue #58's point 6 (foxhound pull request 83: hashing
-idle textures less often, back to 8 at the first write) is still the better form of the
-second one.
+At the user's request both were then made the play settings (8fa846a6): mimalloc a default
+feature of `victory` (`--no-default-features` leaves it out, `VICTORY_ALLOCATOR=system` at
+run time), `VICTORY_TEXTURE_HASH_EVERY=64` in `play-1080p.sh`.
+
+### Issue #58's other leads: all neutral in town, the card sets the pace (runs 376-379, 2026-11-30)
+
+Six switches ported from other builds, each read through `ab::pick`, and measured together
+in town (600 s read from 150 s, `VICTORY_AB=10` with the six; the order reversed in the
+second run so that each is a low, often-flipped bit in one of them), on top of pull
+request 64 and `VICTORY_TEXTURE_HASH_EVERY=64`. The effects below are `ab-fit.py`'s, at the
+same draws, from the run where the switch flips most often:
+
+| Switch | What it does (source) | Effect (median) | Seen working |
+|---|---|---|---|
+| `VICTORY_MAPPED_BATCH` | new card memory's mapping waited for once before the lists that can name it, not at each allocation (dankxylese/leotux 652f6a85) | -0.23 ± 0.23 ms | 14,638 of 21,600 barriers found the copy done |
+| `VICTORY_LAND_ASIDE` | landed host lists reset by the late helper, not the submitting thread (TaynanGT/Vice-Tay d0766573, VIctory-NVIDIA #1298) | -0.29 ± 0.22 ms | submitting thread 0.00 ms, helper 2.03 ms a frame |
+| `VICTORY_FILL_PLACED_SOURCE` | a fill behind a copy out of upload memory reads the copy's source (MJ26gaming ea241db3) | +0.19 ± 0.23 ms | never: 0.0 fills a frame; town's fill waits come from shader writes declared over the range |
+| `VICTORY_TEXTURE_IDLE_BACKOFF` | a guarded texture's hash turns come further apart while they find nothing (readmet3xt-lab/foxhound #83) | +0.22 ± 0.25 ms | 4.9 to 1.5 MB hashed a frame |
+| `VICTORY_LATE_WAIT_LISTS` (AB: 512) | more host lists in the air (SlaktarnVI #15) | +0.26 ± 0.25 ms | |
+| `VICTORY_NARROW_BARRIERS` | placed copies' barriers scoped to copies, the title's barrier groups to their stages, read-to-read transitions skipped (VIctory-NVIDIA #799, 5cd5faff) | +0.06 ± 0.25 ms | 742.6 group calls narrowed, 14.7 left out a frame |
+
+The card's gfx engine was 93-94 % busy in both runs: what these take off the processors
+does not shorten the frame here. No picture changed in the boat mission with all six on
+(run 379), and no card hang. Not merged (neutral); the six are on the fork's branch
+`i58-held`, on by default there, for a machine whose processors set the pace.
+
+Merged, as changes of speed with the same result: `Shadow::take` compares by words with
+AVX2 (`word_runs`, leotux 54b3420d; `word_runs_are_the_dword_runs` holds them equal),
+`HOST_WRITTEN` behind a `RwLock` (VIctory-NVIDIA #2226), `forward_fill`'s search bounded by
+the list's first placed copy (`placed_first`, VIctory-NVIDIA 17f47a35), and `VICTORY_AB` able
+to flip `VICTORY_LATE_WAIT_LISTS` to 512.
+
+Renderer patch 1 in town (lead 3): `VICTORY_PORT_CONSTANTS=0` (run 378) is +6.05 ± 0.31 ms a
+frame at the same draws against runs 376-377, the card 75 % busy instead of 93: patch 1
+stays on.
+
+Unit tests under Wine: 451 pass, 4 fail, the four that fail on the branch.
 
 ## Tools
 
