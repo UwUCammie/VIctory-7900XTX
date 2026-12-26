@@ -64,6 +64,10 @@ min_max = "allow"
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
 # gigabytes of game data; keep them fast even in debug builds.
