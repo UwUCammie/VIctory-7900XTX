@@ -1,2 +1,11 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[build]
+# Cap default compile jobs at physical-core sweet spot so concurrent worktree
+# builds do not oversubscribe CPU/RAM or thrash shared package/build locks.
+jobs = 8
+pipelining = true
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
